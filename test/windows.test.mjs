@@ -71,7 +71,11 @@ test('DPAPI seals credentials at rest and migrates a plaintext v0.1.1 state', { 
   assert.ok(raw2.includes('dpapi:v1:'));
   assert.ok(!raw2.includes('plain-access') && !raw2.includes('plain-management'));
   assert.equal(migrated.state.accounts.a.accessToken, 'plain-access');
-  assert.ok((await readdir(dir2)).some((f) => f.startsWith('state.json.bak-')), 'migration backup required');
+  // No plaintext copy may survive migration (backups included).
+  for (const file of await readdir(dir2)) {
+    const text = await readFile(join(dir2, file), 'utf8');
+    assert.ok(!text.includes('plain-access') && !text.includes('plain-management'), `${file} leaked plaintext credentials`);
+  }
 });
 
 test('login requires explicit background consent and stores the plan type', async t => {

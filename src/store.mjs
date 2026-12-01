@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile, rename, chmod, lstat, copyFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rename, chmod, lstat } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -90,10 +90,9 @@ export async function loadStore(dir = defaultDataDir()) {
     },
   };
   // Create the initial document, then migrate a plaintext v0.1.1 file once.
-  if (!persisted) await store.save();
-  else if (needsSealing(persisted)) {
-    await copyFile(path, join(dir, `state.json.bak-${Date.now()}`));
-    await store.save();
-  }
+  // No plaintext backup is written: atomicJson replaces state.json only on
+  // success, so a failed seal leaves the original untouched instead of copying
+  // OAuth credentials into an unencrypted backup file.
+  if (!persisted || needsSealing(persisted)) await store.save();
   return store;
 }
