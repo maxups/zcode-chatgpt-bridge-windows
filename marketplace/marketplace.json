@@ -1,0 +1,35 @@
+{
+  "name": "zcode-chatgpt-bridge-marketplace",
+  "owner": {
+    "name": "weixshaw",
+    "url": "https://github.com/weixshaw"
+  },
+  "description": "ChatGPT plan bridge commands for ZCode",
+  "description_i18n": {
+    "en": "ChatGPT plan bridge commands for ZCode",
+    "zh-CN": "ZCode 的 ChatGPT 订阅桥接管理命令"
+  },
+  "plugins": [
+    {
+      "name": "chatgpt-bridge",
+      "source": "./plugins/chatgpt-bridge",
+      "version": "0.1.1",
+      "description": "Manage the local ChatGPT plan bridge",
+      "description_i18n": {
+        "en": "Manage the local ChatGPT plan bridge",
+        "zh-CN": "管理本机 ChatGPT 订阅桥接的连接、模型和诊断"
+      },
+      "category": "developer-tools",
+      "tags": [
+        "chatgpt",
+        "openai",
+        "macos"
+      ],
+      "author": {
+        "name": "weixshaw",
+        "url": "https://github.com/weixshaw"
+      },
+      "homepage": "https://github.com/weixshaw/zcode-chatgpt-bridge"
+    }
+  ]
+}

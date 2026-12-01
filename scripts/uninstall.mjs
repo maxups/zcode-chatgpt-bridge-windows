@@ -1,0 +1,12 @@
+import { spawnSync } from 'node:child_process';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+if (process.platform !== 'darwin') throw new Error('此卸载器适用于 macOS。');
+const root = join(homedir(), 'Library', 'Application Support', 'ZCode ChatGPT Bridge');
+const label = 'local.zcode.chatgpt-bridge';
+spawnSync('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${label}`], { stdio: 'ignore' });
+await rm(join(homedir(), 'Library', 'LaunchAgents', `${label}.plist`), { force: true });
+await rm(join(root, 'app'), { recursive: true, force: true });
+await rm(join(root, 'app-previous'), { recursive: true, force: true });
+console.log('服务已卸载。账号记录保留在应用 data 目录；如需撤销授权，请在卸载前退出账号，或在 ChatGPT 设置中断开此应用。ZCode 中的供应商与插件可在设置页移除。');

@@ -1,0 +1,120 @@
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { timingSafeEqual } from 'node:crypto';
+import { AuthManager } from './auth.mjs';
+import { Upstream } from './upstream.mjs';
+import { normalizeRequest, HistoryCache, sseEvents } from './adapter.mjs';
+import { BridgeError, safeError, createNetwork } from './network.mjs';
+import { VERSION } from './store.mjs';
+import { configureZCode } from './zcode-config.mjs';
+
+const PUBLIC = new URL('../public/', import.meta.url);
+const equal = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+async function readBody(req) {
+  if (!/^application\/json\b/.test(req.headers['content-type'] || '')) throw new BridgeError(415, 'json_required', '请发送 application/json。');
+  let size = 0; const chunks = [];
+  for await (const c of req) { size += c.length; if (size > 32 * 1024 * 1024) throw new BridgeError(413, 'body_too_large', '请求超过 32 MB。'); chunks.push(c); }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new BridgeError(400, 'invalid_json', '请求 JSON 无效。'); }
+}
+function json(res, status, body) { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(body)); }
+function event(res, value) { return res.write(`event: ${value.type || 'error'}\ndata: ${JSON.stringify(value)}\n\n`); }
+function drained(res) {
+  return new Promise(resolve => {
+    const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
+    res.once('drain', done); res.once('close', done);
+  });
+}
+export async function startBridge({ store, network = createNetwork(), port = store.state.port, auth, upstream } = {}) {
+  auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
+  const history = new HistoryCache(); const active = new Set();
+  const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, lastError: null, lastRequest: null };
+  let origin;
+  const server = createServer(async (req, res) => {
+    res.setHeader('cache-control', 'no-store'); res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    const controller = new AbortController();
+    const cancel = () => { if (!res.writableEnded) controller.abort(); };
+    res.on('close', cancel);
+    try {
+      if (req.headers.host !== new URL(origin).host) throw new BridgeError(403, 'invalid_host', '请使用 127.0.0.1 本地地址。');
+      if (req.headers.origin && req.headers.origin !== origin) throw new BridgeError(403, 'invalid_origin', '拒绝跨站请求。');
+      const url = new URL(req.url, origin); const path = url.pathname;
+      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION });
+      if (req.method === 'GET' && ['/', '/app.js', '/style.css'].includes(path)) {
+        const file = path === '/' ? 'index.html' : path.slice(1);
+        const content = await readFile(new URL(file, PUBLIC));
+        res.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8' }); res.end(content); return;
+      }
+      if (req.method === 'GET' && path === '/auth/callback') {
+        try { await auth.callback(url.searchParams); for (const c of active) c.abort(); history.clear(); upstream.catalogs.clear(); res.writeHead(303, { location: '/?login=success' }); res.end(); }
+        catch (e) { const error = safeError(e); stats.lastError = error.code; res.writeHead(error.status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(`${error.message}\n请回到桥接控制页重新开始登录。`); }
+        return;
+      }
+      const expectedKey = path.startsWith('/v1/') ? store.state.localApiKey : store.state.managementKey;
+      if (!equal(req.headers.authorization || '', `Bearer ${expectedKey}`)) throw new BridgeError(401, 'unauthorized', '本地访问密钥无效。请使用“打开控制台.command”进入。');
+      if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
+      if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: 'ChatGPT 订阅（本地桥接）', baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey });
+      if (req.method === 'POST' && path === '/api/zcode/configure') { await readBody(req); const models = await upstream.models(); return json(res, 200, await configureZCode(store, { baseUrl: `${origin}/v1`, apiKey: store.state.localApiKey, models })); }
+      if (req.method === 'POST' && path === '/api/login') { const body = await readBody(req); return json(res, 200, { url: auth.begin(body.accountId, origin) }); }
+      if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, result); }
+      if (req.method === 'POST' && path === '/api/select') { const body = await readBody(req); for (const c of active) c.abort(); await auth.select(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, { ok: true }); }
+      if (req.method === 'GET' && ['/api/models', '/v1/models'].includes(path)) {
+        const models = await upstream.models(url.searchParams.get('refresh') === '1');
+        return json(res, 200, path === '/v1/models' ? { object: 'list', data: models.map(m => ({ id: m.id, object: 'model', owned_by: 'openai', created: 0 })) } : { models });
+      }
+      if (req.method === 'POST' && path === '/v1/chat/completions') throw new BridgeError(400, 'responses_required', '请将 ZCode 供应商接口格式设为 OpenAI Responses；此桥接使用 /v1/responses。');
+      if (req.method === 'POST' && path === '/v1/responses') {
+        if (active.size >= 8) throw new BridgeError(429, 'too_many_requests', '本地同时请求达到上限，请稍后重试。');
+        const input = await readBody(req); const accountId = store.state.activeAccount;
+        const prior = history.get(accountId, input.previous_response_id);
+        const { body, omitted } = normalizeRequest(input, prior);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
+        active.add(controller);
+        const started = Date.now(); let terminal = false; let complete; let heartbeat;
+        const outputItems = new Map();
+        try {
+          const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
+          // Some official edge responses omit Content-Type while returning valid SSE.
+          // An explicit incompatible type is rejected; otherwise the SSE parser validates every frame.
+          const contentType = response.headers.get('content-type');
+          if (contentType && !contentType.includes('text/event-stream')) throw new BridgeError(502, 'sse_expected', '上游未返回流式响应。');
+          if (input.stream !== false) { res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' }); res.flushHeaders(); heartbeat = setInterval(() => { if (!res.destroyed && !res.writableNeedDrain) res.write(': keepalive\n\n'); }, 20_000); heartbeat.unref(); }
+          for await (const value of sseEvents(response.body)) {
+            if (value.type === 'response.output_item.done' && Number.isInteger(value.output_index) && value.item) outputItems.set(value.output_index, value.item);
+            if (value.type === 'response.completed') {
+              if (!value.response?.id || !Array.isArray(value.response.output)) throw new BridgeError(502, 'response_invalid', '完成事件缺少响应内容。');
+              // ChatGPT plan streams can use a thin terminal envelope (output: []).
+              // Completed item events are the authoritative content in that case.
+              if (!value.response.output.length && outputItems.size) value.response.output = [...outputItems.entries()].sort((a,b) => a[0]-b[0]).map(([,item]) => item);
+              complete = value.response;
+              history.set(accountId, complete.id, body.input, complete.output);
+              terminal = true;
+            }
+            if (['response.failed', 'response.incomplete', 'error'].includes(value.type)) {
+              terminal = true; stats.failed++; stats.lastError = value.response?.error?.code || value.code || value.type;
+            }
+            if (input.stream !== false && !event(res, value)) await drained(res);
+            if (terminal) break;
+          }
+          if (!terminal) throw new BridgeError(502, 'stream_interrupted', '流式响应未收到完成事件。请重试。');
+          if (complete) { stats.completed++; stats.lastError = null; }
+          stats.lastRequest = { model: body.model, durationMs: Date.now() - started, completed: !!complete, omitted };
+          if (input.stream === false) { if (!complete) throw new BridgeError(502, 'response_failed', '推理未完成，请检查 ChatGPT 授权与用量。'); json(res, 200, complete); }
+          else res.end();
+        } catch (e) { if (controller.signal.aborted) stats.cancelled++; else { stats.failed++; stats.lastError = safeError(e).code; } throw e; }
+        finally { clearInterval(heartbeat); active.delete(controller); }
+        return;
+      }
+      throw new BridgeError(404, 'not_found', '接口不存在。');
+    } catch (error) {
+      if (controller.signal.aborted || res.destroyed) return;
+      const e = safeError(error);
+      if (res.headersSent) { event(res, { type: 'error', code: e.code, message: e.message }); res.end(); }
+      else json(res, e.status, { error: { type: 'bridge_error', code: e.code, message: e.message } });
+    }
+  });
+  server.requestTimeout = 60_000; server.headersTimeout = 15_000;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+  origin = `http://127.0.0.1:${server.address().port}`;
+  return { server, origin, auth, upstream, history, stats, close: async () => { for (const c of active) c.abort(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
+}
