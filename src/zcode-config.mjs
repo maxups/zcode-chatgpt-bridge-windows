@@ -3,13 +3,14 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { atomicJson } from './store.mjs';
 import { BridgeError } from './network.mjs';
+import { PROVIDER_NAME } from './i18n.mjs';
 
 export const PROVIDER_ID = 'custom:zcode-chatgpt-bridge';
 export function withBridgeProvider(document, { baseUrl, apiKey, models }) {
   if (document?.schemaVersion !== 1 || !Array.isArray(document.config?.providerConfigRules?.providerRules) || !document.config?.modelConfigRules) throw new BridgeError(409, 'zcode_config_unsupported', 'ZCode 配置格式尚未适配，请按控制页信息手动添加供应商。');
   if (!models?.length) throw new BridgeError(400, 'models_required', '请先登录并加载可用模型。');
   const next = structuredClone(document); const ids = [...new Set(models.map(m => m.id))];
-  const rule = { providerId: PROVIDER_ID, providerName: 'ChatGPT 订阅（本地桥接）', enabled: true, config: { group: 'standard-personal', access: { type: 'api-key', apiKey }, api: { type: 'openai-responses', baseUrl }, personalModelIds: ids, modelOrder: ids, visibility: 'visible' } };
+  const rule = { providerId: PROVIDER_ID, providerName: PROVIDER_NAME, enabled: true, config: { group: 'standard-personal', access: { type: 'api-key', apiKey }, api: { type: 'openai-responses', baseUrl }, personalModelIds: ids, modelOrder: ids, visibility: 'visible' } };
   const rules = next.config.providerConfigRules.providerRules;
   const index = rules.findIndex(r => r.providerId === PROVIDER_ID);
   if (index < 0) rules.push(rule); else rules[index] = rule;

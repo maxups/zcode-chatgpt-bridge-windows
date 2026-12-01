@@ -1,19 +1,15 @@
 ---
-description: 打开本机 ChatGPT 订阅桥接控制台，完成授权或查看连接配置
+description: Открыть консоль локального моста ChatGPT и подключить подписку
 ---
-使用终端执行下面的命令（按平台选择），打开独立的本地控制台。登录由用户在 OpenAI 官方浏览器页面完成，不要代填账号密码，不读取或输出 state.json、OAuth token、本地 API Key 或管理密钥。
+Отвечай на языке пользователя (по умолчанию русский; поддерживаются English и 中文).
 
-Windows（Git Bash）：
-```sh
-node "$LOCALAPPDATA/ZCode ChatGPT Bridge/app/bin/bridge.mjs" open
-```
-Windows（PowerShell）：
-```powershell
-node "$env:LOCALAPPDATA\ZCode ChatGPT Bridge\app\bin\bridge.mjs" open
-```
-macOS：
-```sh
-node "$HOME/Library/Application Support/ZCode ChatGPT Bridge/app/bin/bridge.mjs" open
-```
+Открой консоль моста командой для текущей платформы:
+- Windows (Git Bash): `node "$LOCALAPPDATA/ZCode ChatGPT Bridge/app/bin/bridge.mjs" open`
+- Windows (PowerShell): `node "$env:LOCALAPPDATA\ZCode ChatGPT Bridge\app\bin\bridge.mjs" open`
+- macOS: `node "$HOME/Library/Application Support/ZCode ChatGPT Bridge/app/bin/bridge.mjs" open`
 
-向用户说明：控制台会先要求勾选同意“后台请求（会话标题、记忆提取）使用 ChatGPT 套餐”，并给出用量管理链接；随后登录 ChatGPT、刷新账号模型目录，并提供添加 ZCode 自定义供应商所需的信息；接口格式选 OpenAI Responses。若服务没有安装：Windows 运行 `node scripts/install-win.mjs`，macOS 运行发行包中的“安装.command”。不要把本插件描述为已替换当前会话主模型。
+Вход выполняет пользователь на официальной странице OpenAI; не заполняй пароль и не читай/не выводи state.json, OAuth-токены, локальный API-ключ или managementKey.
+
+Объясни пользователю: в консоли нужно отметить согласие на фоновые запросы (заголовки сессий и извлечение памяти) с использованием плана ChatGPT, затем нажать «Continue with ChatGPT» (официальная кнопка, оформление не менять). После входа консоль покажет аккаунт, план, ссылку «Посмотреть использование ChatGPT» (https://chatgpt.com/settings/usage) и каталог моделей.
+
+Для подключения в ZCode: формат API — OpenAI Responses, базовый URL `http://127.0.0.1:19781/v1`, имя провайдера «ChatGPT — подписка», локальный ключ — из консоли; ID моделей — из каталога без изменений. Если сервис не установлен: Windows — `node scripts/install-win.mjs`, macOS — «安装.command». Не утверждай, что плагин заменил основную модель текущей сессии.

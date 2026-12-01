@@ -4,7 +4,8 @@
   "description": "Manage the local ChatGPT plan bridge",
   "description_i18n": {
     "en": "Manage the local ChatGPT plan bridge",
-    "zh-CN": "管理本机 ChatGPT 订阅桥接的连接、模型和诊断"
+    "zh-CN": "管理本机 ChatGPT 订阅桥接的连接、模型和诊断",
+    "ru": "Управление локальным мостом подписки ChatGPT"
   },
   "author": {
     "name": "weixshaw",
@@ -14,7 +15,10 @@
   "keywords": [
     "chatgpt",
     "openai",
-    "macos"
+    "macos",
+    "windows",
+    "russian",
+    "localization"
   ],
   "commands": "./commands",
   "homepage": "https://github.com/weixshaw/zcode-chatgpt-bridge",

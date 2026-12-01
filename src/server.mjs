@@ -8,6 +8,7 @@ import { BridgeError, safeError, createNetwork } from './network.mjs';
 import { VERSION } from './store.mjs';
 import { configureZCode } from './zcode-config.mjs';
 import { evaluateClientBinding, lookupClientExecutable } from './client-binding.mjs';
+import { PROVIDER_NAME, errorMessage, normalizeLocale } from './i18n.mjs';
 
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
 
@@ -43,7 +44,7 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (req.headers.origin && req.headers.origin !== origin) throw new BridgeError(403, 'invalid_origin', '拒绝跨站请求。');
       const url = new URL(req.url, origin); const path = url.pathname;
       if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION });
-      if (req.method === 'GET' && ['/', '/app.js', '/style.css'].includes(path)) {
+      if (req.method === 'GET' && ['/', '/app.js', '/i18n.js', '/style.css'].includes(path)) {
         const file = path === '/' ? 'index.html' : path.slice(1);
         const content = await readFile(new URL(file, PUBLIC));
         res.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8' }); res.end(content); return;
@@ -67,8 +68,9 @@ export async function startBridge({ store, network = createNetwork(), port = sto
           if (verdict.reason !== 'allowlisted') stats.bindingWarnings++;
         }
       }
-      if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), consentBackground: store.state.consentBackground === true, clientBinding: store.state.clientBinding, usageUrl: USAGE_URL, stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
-      if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: 'ChatGPT 订阅（本地桥接）', baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey, consentBackground: store.state.consentBackground === true, usageUrl: USAGE_URL });
+      if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, locale: store.state.locale, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), consentBackground: store.state.consentBackground === true, clientBinding: store.state.clientBinding, usageUrl: USAGE_URL, stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
+      if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: PROVIDER_NAME, baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey, locale: store.state.locale, consentBackground: store.state.consentBackground === true, usageUrl: USAGE_URL });
+      if (req.method === 'POST' && path === '/api/locale') { const body = await readBody(req); store.state.locale = normalizeLocale(body.locale); await store.save(); return json(res, 200, { ok: true, locale: store.state.locale }); }
       if (req.method === 'POST' && path === '/api/consent') { const body = await readBody(req); const next = body.background === true; store.state.consentBackground = next; await store.save();
         // Revocation takes effect immediately: in-flight background requests stop,
         // and new background requests are rejected until consent is granted again.
@@ -135,21 +137,23 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       throw new BridgeError(404, 'not_found', '接口不存在。');
     } catch (error) {
       if (res.destroyed) return;
+      const locale = store.state.locale;
       // A server-initiated abort (consent revocation, logout, account switch)
       // must terminate the client request instead of leaving it hanging.
       if (controller.signal.aborted) {
-        const revoked = { type: 'bridge_error', code: 'background_consent_revoked', message: '后台请求因撤回同意而停止。' };
+        const revoked = { type: 'bridge_error', code: 'background_consent_revoked', message: errorMessage(locale, 'background_consent_revoked') };
         if (res.headersSent) { event(res, { type: 'error', code: revoked.code, message: revoked.message }); res.end(); }
         else json(res, 409, { error: revoked });
         return;
       }
       const e = safeError(error);
-      if (res.headersSent) { event(res, { type: 'error', code: e.code, message: e.message }); res.end(); }
+      const message = errorMessage(locale, e.code, e.message);
+      if (res.headersSent) { event(res, { type: 'error', code: e.code, message }); res.end(); }
       else {
-        const error = { type: 'bridge_error', code: e.code, message: e.message };
+        const payload = { type: 'bridge_error', code: e.code, message };
         // SIWC limit-state: point the client at ChatGPT usage management.
-        if (e.status === 429 || /limit|quota|usage/i.test(e.code)) error.manage_usage_url = USAGE_URL;
-        json(res, e.status, { error });
+        if (e.status === 429 || /limit|quota|usage/i.test(e.code)) payload.manage_usage_url = USAGE_URL;
+        json(res, e.status, { error: payload });
       }
     }
   });

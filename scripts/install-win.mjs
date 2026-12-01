@@ -6,7 +6,7 @@ import { access, cp, copyFile, mkdir, readFile, rename, rm, writeFile } from 'no
 import { spawnSync } from 'node:child_process';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installPaths, newManifest, runPowerShell, taskRegisterScript, taskUnregisterScript, TASK_NAME } from './win-install-lib.mjs';
+import { installPaths, newManifest, runPowerShell, taskRegisterScript, taskUnregisterScript, taskStateScript, TASK_NAME } from './win-install-lib.mjs';
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
@@ -71,9 +71,16 @@ try {
   await rename(staged, paths.app);
   actions.push(`app installed -> ${paths.app}`);
   if (!noTask) {
-    const result = runPowerShell(taskRegisterScript({ nodeExe: process.execPath, appDir: paths.app, taskName }));
-    if (result.status !== 0) throw new Error(`Register-ScheduledTask failed: ${result.stderr || result.stdout || result.error?.message || result.status} (per-user Interactive/Limited task must not need admin)`);
-    taskCreated = true; actions.push(`logon task created -> ${taskName} (Interactive, Limited)`);
+    // Updating an existing installation reuses its task: re-registering a task
+    // created by another installer context can be denied without elevation.
+    const exists = runPowerShell(taskStateScript(taskName)).status === 0;
+    if (exists) {
+      actions.push(`logon task already present -> ${taskName} (kept)`);
+    } else {
+      const result = runPowerShell(taskRegisterScript({ nodeExe: process.execPath, appDir: paths.app, taskName }));
+      if (result.status !== 0) throw new Error(`Register-ScheduledTask failed: ${result.stderr || result.stdout || result.error?.message || result.status} (per-user Interactive/Limited task must not need admin)`);
+      taskCreated = true; actions.push(`logon task created -> ${taskName} (Interactive, Limited)`);
+    }
   }
   await writeFile(manifestPath, JSON.stringify(newManifest({ version: '0.1.1', taskName, paths, backups, actions }), null, 2) + '\n');
   if (registerPlugin) {

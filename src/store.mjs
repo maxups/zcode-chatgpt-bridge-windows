@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { dpapiAvailable, dpapiProtect, dpapiUnprotect, DPAPI_PREFIX } from './secrets.mjs';
+import { DEFAULT_LOCALE, normalizeLocale } from './i18n.mjs';
 
 export const VERSION = '0.1.1';
 export const DEFAULT_PORT = 19781;
@@ -73,8 +74,9 @@ export async function loadStore(dir = defaultDataDir()) {
   const persisted = await readJson(path, null);
   const state = persisted
     ? openState(persisted)
-    : { version: 1, hostId: `urn:uuid:${randomUUID()}`, port: DEFAULT_PORT, managementKey: randomBytes(32).toString('hex'), localApiKey: `zb_${randomBytes(32).toString('hex')}`, accounts: {}, activeAccount: null, consentBackground: false, clientBinding: { mode: 'warn', allow: ['ZCode.exe'] } };
+    : { version: 1, hostId: `urn:uuid:${randomUUID()}`, port: DEFAULT_PORT, managementKey: randomBytes(32).toString('hex'), localApiKey: `zb_${randomBytes(32).toString('hex')}`, accounts: {}, activeAccount: null, consentBackground: false, clientBinding: { mode: 'warn', allow: ['ZCode.exe'] }, locale: DEFAULT_LOCALE };
   if (typeof state.consentBackground !== 'boolean') state.consentBackground = false;
+  state.locale = normalizeLocale(state.locale);
   if (!state.clientBinding || typeof state.clientBinding !== 'object')
     state.clientBinding = { mode: 'warn', allow: ['ZCode.exe'] };
   if (state.version !== 1 || !state.managementKey || !state.localApiKey || !state.hostId || !state.accounts || !Number.isInteger(state.port) || state.port < 1024 || state.port > 65535) throw new Error('本地配置无效；请保留数据目录并检查 state.json。');
