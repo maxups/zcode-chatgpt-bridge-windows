@@ -78,6 +78,69 @@ test('DPAPI seals credentials at rest and migrates a plaintext v0.1.1 state', { 
   }
 });
 
+const sseDone = { type: 'response.completed', response: { id: 'r1', object: 'response', status: 'completed', output: [{ type: 'message', id: 'm', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }] } };
+const sseUpstream = (events) => new Response(events.map((f) => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
+
+test('background (non-stream) requests are rejected without consent and allowed with it', async t => {
+  const { app, store } = await serverFixture(t, async () => sseUpstream([sseDone]));
+  const req = (stream) => fetch(`${app.origin}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', input: 'x', stream }),
+  });
+  store.state.consentBackground = false;
+  const denied = await req(false);
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error.code, 'background_consent_required');
+  // Foreground streaming requests are the user's explicit action and stay allowed.
+  const foreground = await req(true);
+  assert.equal(foreground.status, 200);
+  store.state.consentBackground = true;
+  const allowed = await req(false);
+  assert.equal(allowed.status, 200);
+});
+
+test('revoking consent stops in-flight background requests and blocks new ones', async t => {
+  let releaseUpstream;
+  const gate = new Promise((resolve) => { releaseUpstream = resolve; });
+  const { app, store } = await serverFixture(t, async (_url, init) => {
+    init.signal.addEventListener('abort', () => releaseUpstream('aborted'), { once: true });
+    return new Response(new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('event: response.created\ndata: {"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}\n\n'));
+        // Wire the body to the abort signal so the server's SSE read unblocks.
+        init.signal.addEventListener('abort', () => { try { c.error(new Error('aborted')); } catch {} }, { once: true });
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  store.state.consentBackground = true;
+  const backgroundReq = fetch(`${app.origin}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', input: 'x', stream: false }),
+  });
+  // Let the background request reach the upstream, then revoke consent.
+  await new Promise((r) => setTimeout(r, 60));
+  const mgmt = store.state.managementKey;
+  const revoke = await fetch(`${app.origin}/api/consent`, {
+    method: 'POST', headers: { authorization: `Bearer ${mgmt}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ background: false }),
+  });
+  assert.equal(revoke.status, 200);
+  const revoked = await revoke.json();
+  assert.equal(revoked.consentBackground, false);
+  assert.ok(revoked.stoppedBackgroundRequests >= 1, 'in-flight background request must be counted');
+  const upstreamResult = await Promise.race([gate, new Promise((r) => setTimeout(() => r('timeout'), 2000))]);
+  assert.equal(upstreamResult, 'aborted', 'upstream stream must be aborted on revocation');
+  const finished = await backgroundReq;
+  assert.equal(finished.status, 409, 'revoked background request must get a terminal response');
+  assert.equal((await finished.json()).error.code, 'background_consent_revoked');
+  // New background requests are rejected until consent is granted again.
+  const again = await fetch(`${app.origin}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', input: 'x', stream: false }),
+  });
+  assert.equal(again.status, 403);
+});
+
 test('login requires explicit background consent and stores the plan type', async t => {
   const { store } = await fixture(t);
   const auth = new AuthManager(store, async () => Response.json(tokens()), {

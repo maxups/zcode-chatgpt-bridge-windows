@@ -21,6 +21,7 @@ function stream(events) { return new Response(events.map(frame).join(''), { head
 async function fixture(t, upstreamFn) {
   const dir = await mkdtemp(join(tmpdir(), 'zc4-bridge-'));
   const store = await loadStore(dir); connected(store);
+  store.state.consentBackground = true;
   store.state.clientBinding = { mode: 'off', allow: [] };
   const calls = [];
   const network = async (url, init) => { calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined }); return upstreamFn(url, init, calls.length); };

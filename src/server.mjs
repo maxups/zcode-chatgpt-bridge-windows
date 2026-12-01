@@ -29,7 +29,7 @@ function drained(res) {
 }
 export async function startBridge({ store, network = createNetwork(), port = store.state.port, auth, upstream } = {}) {
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
-  const history = new HistoryCache(); const active = new Set();
+  const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
   let origin;
   const server = createServer(async (req, res) => {
@@ -69,7 +69,11 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       }
       if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), consentBackground: store.state.consentBackground === true, clientBinding: store.state.clientBinding, usageUrl: USAGE_URL, stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
       if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: 'ChatGPT 订阅（本地桥接）', baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey, consentBackground: store.state.consentBackground === true, usageUrl: USAGE_URL });
-      if (req.method === 'POST' && path === '/api/consent') { const body = await readBody(req); store.state.consentBackground = body.background === true; await store.save(); return json(res, 200, { ok: true, consentBackground: store.state.consentBackground }); }
+      if (req.method === 'POST' && path === '/api/consent') { const body = await readBody(req); const next = body.background === true; store.state.consentBackground = next; await store.save();
+        // Revocation takes effect immediately: in-flight background requests stop,
+        // and new background requests are rejected until consent is granted again.
+        let stopped = 0; if (!next) { for (const c of backgrounds) { c.abort(); stopped++; } backgrounds.clear(); }
+        return json(res, 200, { ok: true, consentBackground: next, stoppedBackgroundRequests: stopped }); }
       if (req.method === 'POST' && path === '/api/zcode/configure') { await readBody(req); const models = await upstream.models(); return json(res, 200, await configureZCode(store, { baseUrl: `${origin}/v1`, apiKey: store.state.localApiKey, models })); }
       if (req.method === 'POST' && path === '/api/login') { const body = await readBody(req); return json(res, 200, { url: auth.begin(body.accountId, origin) }); }
       if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, result); }
@@ -82,10 +86,17 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (req.method === 'POST' && path === '/v1/responses') {
         if (active.size >= 8) throw new BridgeError(429, 'too_many_requests', '本地同时请求达到上限，请稍后重试。');
         const input = await readBody(req); const accountId = store.state.activeAccount;
+        // ZCode background requests (session titles, memory extraction) arrive as
+        // non-streaming calls; main turns always stream. SIWC requires explicit
+        // consent for plan use in the background, so non-streaming requests are
+        // gated on consentBackground and aborted when consent is revoked.
+        const background = input?.stream === false;
+        if (background && store.state.consentBackground !== true)
+          throw new BridgeError(403, 'background_consent_required', '后台请求需要先在控制台同意使用 ChatGPT 套餐。');
         const prior = history.get(accountId, input.previous_response_id);
         const { body, omitted } = normalizeRequest(input, prior);
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
-        active.add(controller);
+        active.add(controller); if (background) backgrounds.add(controller);
         const started = Date.now(); let terminal = false; let complete; let heartbeat;
         const outputItems = new Map();
         try {
@@ -118,12 +129,20 @@ export async function startBridge({ store, network = createNetwork(), port = sto
           if (input.stream === false) { if (!complete) throw new BridgeError(502, 'response_failed', '推理未完成，请检查 ChatGPT 授权与用量。'); json(res, 200, complete); }
           else res.end();
         } catch (e) { if (controller.signal.aborted) stats.cancelled++; else { stats.failed++; stats.lastError = safeError(e).code; } throw e; }
-        finally { clearInterval(heartbeat); active.delete(controller); }
+        finally { clearInterval(heartbeat); active.delete(controller); backgrounds.delete(controller); }
         return;
       }
       throw new BridgeError(404, 'not_found', '接口不存在。');
     } catch (error) {
-      if (controller.signal.aborted || res.destroyed) return;
+      if (res.destroyed) return;
+      // A server-initiated abort (consent revocation, logout, account switch)
+      // must terminate the client request instead of leaving it hanging.
+      if (controller.signal.aborted) {
+        const revoked = { type: 'bridge_error', code: 'background_consent_revoked', message: '后台请求因撤回同意而停止。' };
+        if (res.headersSent) { event(res, { type: 'error', code: revoked.code, message: revoked.message }); res.end(); }
+        else json(res, 409, { error: revoked });
+        return;
+      }
       const e = safeError(error);
       if (res.headersSent) { event(res, { type: 'error', code: e.code, message: e.message }); res.end(); }
       else {

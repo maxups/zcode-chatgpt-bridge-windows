@@ -57,6 +57,13 @@ async function login(accountId) {
   catch (e) { tab?.close(); throw e; }
 }
 $('login').onclick = () => action($('login'), () => login());
+$('consent').onchange = async () => {
+  try {
+    const result = await api('/api/consent', { background: $('consent').checked });
+    lastStatus = { ...(lastStatus ?? {}), consentBackground: result.consentBackground };
+    notice(result.consentBackground ? '已同意后台请求使用 ChatGPT 套餐。' : `已撤回同意；${result.stoppedBackgroundRequests > 0 ? `已停止 ${result.stoppedBackgroundRequests} 个进行中的后台请求。` : '新的后台请求将被拒绝。'}`, false);
+  } catch (e) { notice(e.message, true); }
+};
 $('logout').onclick = () => action($('logout'), async () => { const result = await api('/api/logout', {}); catalogLoaded = false; notice(result.revoked ? '已退出，远端会话已撤销。' : '已退出本机；远端撤销未确认，可在 ChatGPT 设置中断开应用。'); await refresh(); });
 $('refresh').onclick = () => action($('refresh'), () => models(true));
 $('copyUrl').onclick = () => setup && copy(setup.baseUrl);
