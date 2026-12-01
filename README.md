@@ -1,5 +1,7 @@
 # ZCode ChatGPT Bridge
 
+**Windows 11 build (ru/en/zh): [README-WINDOWS.md](README-WINDOWS.md)**
+
 [GitHub 源码](https://github.com/weixshaw/zcode-chatgpt-bridge) · [下载 macOS 安装包](https://github.com/weixshaw/zcode-chatgpt-bridge/releases) · [English plugin guide](marketplace/plugins/chatgpt-bridge/README.md)
 
 macOS 本地 ChatGPT 订阅桥接服务，附标准 ZCode 命令插件。通过 ZCode 自定义 **OpenAI Responses** 供应商使用，不修改 ZCode.app，也不读取 Codex 或其他应用的授权文件。
