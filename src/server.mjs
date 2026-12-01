@@ -7,6 +7,9 @@ import { normalizeRequest, HistoryCache, sseEvents } from './adapter.mjs';
 import { BridgeError, safeError, createNetwork } from './network.mjs';
 import { VERSION } from './store.mjs';
 import { configureZCode } from './zcode-config.mjs';
+import { evaluateClientBinding, lookupClientExecutable } from './client-binding.mjs';
+
+const USAGE_URL = 'https://chatgpt.com/settings/usage';
 
 const PUBLIC = new URL('../public/', import.meta.url);
 const equal = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -27,7 +30,7 @@ function drained(res) {
 export async function startBridge({ store, network = createNetwork(), port = store.state.port, auth, upstream } = {}) {
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
   const history = new HistoryCache(); const active = new Set();
-  const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, lastError: null, lastRequest: null };
+  const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
   let origin;
   const server = createServer(async (req, res) => {
     res.setHeader('cache-control', 'no-store'); res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
@@ -51,9 +54,22 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         return;
       }
       const expectedKey = path.startsWith('/v1/') ? store.state.localApiKey : store.state.managementKey;
-      if (!equal(req.headers.authorization || '', `Bearer ${expectedKey}`)) throw new BridgeError(401, 'unauthorized', '本地访问密钥无效。请使用“打开控制台.command”进入。');
-      if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
-      if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: 'ChatGPT 订阅（本地桥接）', baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey });
+      if (!equal(req.headers.authorization || '', `Bearer ${expectedKey}`)) throw new BridgeError(401, 'unauthorized', '本地访问密钥无效。请通过桥接控制台进入。');
+      // Best-effort client attribution for the model API. A static provider key
+      // is not proof that the caller is ZCode; on Windows we resolve the TCP peer's
+      // owning executable and compare it with the configured allowlist.
+      if (path.startsWith('/v1/')) {
+        const binding = store.state.clientBinding || { mode: 'warn', allow: ['ZCode.exe'] };
+        if (binding.mode !== 'off') {
+          const clientPath = lookupClientExecutable({ clientPort: req.socket.remotePort, serverPort: req.socket.localPort });
+          const verdict = evaluateClientBinding({ clientPath, allow: binding.allow, mode: binding.mode });
+          if (!verdict.allowed) throw new BridgeError(403, 'client_not_allowed', '桥接仅允许已连接的 ZCode 客户端使用。若确需受控调试，请在 state.json 将 clientBinding.mode 设为 off。');
+          if (verdict.reason !== 'allowlisted') stats.bindingWarnings++;
+        }
+      }
+      if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), consentBackground: store.state.consentBackground === true, clientBinding: store.state.clientBinding, usageUrl: USAGE_URL, stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
+      if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: 'ChatGPT 订阅（本地桥接）', baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey, consentBackground: store.state.consentBackground === true, usageUrl: USAGE_URL });
+      if (req.method === 'POST' && path === '/api/consent') { const body = await readBody(req); store.state.consentBackground = body.background === true; await store.save(); return json(res, 200, { ok: true, consentBackground: store.state.consentBackground }); }
       if (req.method === 'POST' && path === '/api/zcode/configure') { await readBody(req); const models = await upstream.models(); return json(res, 200, await configureZCode(store, { baseUrl: `${origin}/v1`, apiKey: store.state.localApiKey, models })); }
       if (req.method === 'POST' && path === '/api/login') { const body = await readBody(req); return json(res, 200, { url: auth.begin(body.accountId, origin) }); }
       if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, result); }
@@ -110,7 +126,12 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (controller.signal.aborted || res.destroyed) return;
       const e = safeError(error);
       if (res.headersSent) { event(res, { type: 'error', code: e.code, message: e.message }); res.end(); }
-      else json(res, e.status, { error: { type: 'bridge_error', code: e.code, message: e.message } });
+      else {
+        const error = { type: 'bridge_error', code: e.code, message: e.message };
+        // SIWC limit-state: point the client at ChatGPT usage management.
+        if (e.status === 429 || /limit|quota|usage/i.test(e.code)) error.manage_usage_url = USAGE_URL;
+        json(res, e.status, { error });
+      }
     }
   });
   server.requestTimeout = 60_000; server.headersTimeout = 15_000;

@@ -15,7 +15,9 @@
     "start": "node bin/bridge.mjs serve",
     "test": "node --test test/*.test.mjs",
     "check": "node scripts/check.mjs",
-    "pack:release": "node scripts/package.mjs"
+    "pack:release": "node scripts/package.mjs",
+    "install:win": "node scripts/install-win.mjs",
+    "uninstall:win": "node scripts/uninstall-win.mjs"
   },
   "dependencies": {
     "jose": "6.1.3",

@@ -11,7 +11,7 @@ export class AuthManager {
     this.pending = null; this.refreshes = new Map(); this.generation = 0; this.signingOut = new Set();
   }
   account(id = this.store.state.activeAccount) { return this.store.state.accounts[id]; }
-  list() { return Object.entries(this.store.state.accounts).map(([id, a]) => ({ id, label: a.email || a.subject, connected: !!a.accessToken, active: id === this.store.state.activeAccount })); }
+  list() { return Object.entries(this.store.state.accounts).map(([id, a]) => ({ id, label: a.email || a.subject, planType: a.planType ?? null, connected: !!a.accessToken, active: id === this.store.state.activeAccount })); }
   begin(accountId, origin) {
     const account = accountId ? this.account(accountId) : null;
     if (accountId && !account) throw new BridgeError(404, 'account_not_found', '账号记录不存在。');
@@ -48,6 +48,9 @@ export class AuthManager {
   async callback(query) {
     const pending = this.pending;
     if (!pending || pending.expiresAt < this.clock() || query.get('state') !== pending.state) throw new BridgeError(400, 'oauth_state_invalid', '登录请求已过期或不匹配，请重新开始登录。');
+    // SIWC requires explicit consent before background (title/memory) requests
+    // can use the plan. Keep pending so the user can consent and retry the callback.
+    if (this.store.state.consentBackground !== true) throw new BridgeError(403, 'consent_required', '请先在控制台同意后台请求使用 ChatGPT 套餐，并阅读用量说明。');
     this.pending = null;
     if (query.has('error')) throw new BridgeError(400, 'oauth_denied', '授权未完成，请重新登录并允许使用 ChatGPT 套餐。');
     const clientId = query.get('client_id') || pending.clientId;
@@ -60,7 +63,8 @@ export class AuthManager {
     const scopes = String(token.scope || '').split(/\s+/);
     if (!scopes.includes('chatgpt.tokens.use.direct') || !scopes.includes('resource.invoke')) throw new BridgeError(403, 'plan_scope_missing', '未获得 ChatGPT 套餐调用权限；请重新授权。');
     const id = createHash('sha256').update(`${clientId}\0${identity.sub}`).digest('hex').slice(0, 24);
-    this.store.state.accounts[id] = { clientId, subject: identity.sub, email: identity.email || '', idToken: token.id_token, accessToken: token.access_token, refreshToken: token.refresh_token, scopes, expiresAt: this.clock() + Number(token.expires_in) * 1000 };
+    const planType = identity['https://api.openai.com/auth']?.chatgpt_plan_type ?? null;
+    this.store.state.accounts[id] = { clientId, subject: identity.sub, email: identity.email || '', planType, idToken: token.id_token, accessToken: token.access_token, refreshToken: token.refresh_token, scopes, expiresAt: this.clock() + Number(token.expires_in) * 1000 };
     this.store.state.activeAccount = id; this.generation++;
     await this.store.save();
     return id;

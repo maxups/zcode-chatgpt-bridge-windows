@@ -15,6 +15,7 @@ import { writeFile } from 'node:fs/promises';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'zcode-bridge-test-')); const store = await loadStore(dir);
+  store.state.consentBackground = true;
   t.after(() => rm(dir, { recursive: true, force: true })); return store;
 }
 const scopes = 'openid resource.invoke chatgpt.tokens.use.direct';
@@ -26,8 +27,16 @@ function streamResponse(events) { return new Response(events.map(frame).join('')
 
 test('store persists stable host identity and owner-only permissions', async t => {
   const store = await fixture(t); const second = await loadStore(store.dir);
-  assert.equal(second.state.hostId, store.state.hostId); assert.equal((await stat(join(store.dir, 'state.json'))).mode & 0o777, 0o600);
-  assert.equal((await stat(store.dir)).mode & 0o777, 0o700);
+  assert.equal(second.state.hostId, store.state.hostId);
+  if (process.platform === 'win32') {
+    // Windows does not enforce POSIX modes; secrets must be DPAPI-sealed instead.
+    const doc = JSON.parse(await readFile(join(store.dir, 'state.json'), 'utf8'));
+    assert.ok(String(doc.secrets).startsWith('dpapi:v1:'), 'secrets must be DPAPI-sealed');
+    assert.equal(doc.managementKey, undefined); assert.equal(doc.localApiKey, undefined);
+  } else {
+    assert.equal((await stat(join(store.dir, 'state.json'))).mode & 0o777, 0o600);
+    assert.equal((await stat(store.dir)).mode & 0o777, 0o700);
+  }
   store.state.port = 19782; const first = store.save(); store.state.port = 19783; await Promise.all([first, store.save()]);
   assert.equal(JSON.parse(await readFile(join(store.dir, 'state.json'))).port, 19783);
 });
