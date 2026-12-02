@@ -36,8 +36,10 @@ node scripts\install-win.mjs
 ```bat
 node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\bin\bridge.mjs" open
 ```
-1. В консоли отметьте согласие на **фоновые запросы** (заголовки сессий/память) — без него
-   OAuth-callback отклоняется (`consent_required`), как требует SIWC.
+1. В консоли отметьте согласие на **фоновые запросы** (заголовки сессий, извлечение и recall
+   памяти, обработка WebFetch) — без него OAuth-callback отклоняется (`consent_required`), как
+   требует SIWC, а все нестриминговые запросы ZCode получают 403 `background_consent_required`
+   ещё до обращения к upstream. По умолчанию согласие **выключено**.
 2. «Continue with ChatGPT» → вход на официальной странице OpenAI (браузер; пароль вводите только там).
 3. «刷新目录» загрузит реальные модели аккаунта; отображаются email, план и ссылка на
    https://chatgpt.com/settings/usage.

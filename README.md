@@ -16,6 +16,32 @@ ZCode не модифицируется: он подключается как о
 - Согласие на фоновые запросы; отзыв согласия немедленно останавливает идущие фоновые запросы.
 - Без автоматической ротации аккаунтов и без переключения на платный API.
 - Совместимость с ZCode 4.0.0: `store:false`, `stream:true`, MCP-инструменты, многоходовой контекст.
+- ZCode 4.1.2+: индикатор **«Используется ChatGPT …»** в `composer.status` только при выбранном
+  и авторизованном SIWC-провайдере; клик открывает view с официальной страницей управления квотой.
+- Локальный `usage.jsonl` и панель статистики за 5 часов / 24 часа / 7 дней с разбивкой по моделям.
+  Это не остаток подписочной квоты; промпты, ответы и токены в журнал не пишутся.
+
+## Что нового
+### 2026-12-02 — нестриминговые запросы и согласие
+- Отсутствующее поле `stream` трактуется как `stream:false` по спецификации Responses API.
+- Согласие на фоновые запросы проверяется **до обращения к upstream** и по умолчанию выключено.
+  Без согласия ZCode получает `403 background_consent_required` для заголовков сессий,
+  извлечения/recall памяти и обработки WebFetch; основной ход (streaming) продолжает работать.
+- Non-streaming клиенты получают собранный до `response.completed` SSE в виде JSON.
+  `response.failed` и `response.incomplete` возвращаются как HTTP 429/502 (код
+  `incomplete_<reason>`), тайм-аут — 504 `request_timeout`.
+- Upstream всегда получает `stream:true` и `store:false`; toolset, reasoning и кэширование
+  не менялись. `reasoning=none` не считается признаком фонового запроса.
+- Тесты: 63/63.
+
+### 2026-12-01/02 — статистика, индикатор и диагностика
+- Локальный `usage.jsonl` (модель, effort, input/cached/output/reasoning, длительность,
+  foreground/background, HTTP-статус/ошибка) и панель 5ч/24ч/7д по моделям в консоли.
+- Плагин: провайдер-зависимый индикатор `composer.status` и view с официальной страницей квоты
+  и локальными таблицами; для чужих провайдеров индикатор скрыт.
+- Opt-in диагностика кэша (`ZCODE_BRIDGE_CACHE_DIAGNOSTICS`, `ZCODE_BRIDGE_CACHE_KEY`;
+  по умолчанию выключены): HMAC-хэши префиксов без содержимого, `cache_write_tokens`,
+  сравнение toolset/order/schema.
 
 ## Требования
 - Windows 10/11 x64, Node.js **>= 22** (проверено на 24).
@@ -38,7 +64,8 @@ node scripts\install-win.mjs
 ```bat
 node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\bin\bridge.mjs" open
 ```
-1. Отметьте согласие на фоновые запросы (заголовки сессий и извлечение памяти).
+1. Отметьте согласие на фоновые запросы (заголовки сессий, извлечение и recall памяти, обработка
+   WebFetch). По умолчанию оно выключено: нестриминговые запросы ZCode отклоняются до upstream.
 2. Нажмите **Continue with ChatGPT** и завершите вход на официальной странице OpenAI.
 3. Консоль покажет аккаунт, план, ссылку «Посмотреть использование ChatGPT» и каталог моделей.
 4. В ZCode добавьте провайдера: формат **OpenAI Responses**, базовый URL
@@ -57,6 +84,21 @@ node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\bin\bridge.mjs" open
 | `/chatgpt-status` | Состояние сервиса, аккаунта, плана и согласия |
 | `/chatgpt-models` | Обновить каталог моделей аккаунта |
 | `/chatgpt-doctor` | Диагностика сервиса, авторизации и каталога |
+
+## Индикатор и статистика
+- В ZCode 4.1.2+ плагин добавляет слот `composer.status`. Текст «Используется ChatGPT Plus»
+  (или другой план из `planType`) виден только для провайдера `custom:zcode-chatgpt-bridge`
+  и только при активной авторизации; для deepseek и других провайдеров слот скрыт.
+- Клик по индикатору открывает view: официальная страница
+  `https://chatgpt.com/settings/usage` и локальные таблицы 5ч/24ч/7д по моделям
+  (данные из `usage-summary.json`, без секретов). Числовых данных квоты в SIWC API нет.
+- `usage.jsonl` в каталоге данных пишется только по фактическим `response.completed`:
+  время, модель, `reasoning.effort`, input/cached/output/reasoning tokens, длительность,
+  foreground/background, HTTP-статус и код ошибки. Отсутствующие метрики не заменяются нулями.
+- Панель моста агрегирует 5 часов / 24 часа / 7 дней по моделям; `429` и SSE
+  `response.failed` с кодом лимита ссылаются на страницу управления квотой.
+- Локальная статистика токенов **не является остатком подписочной квоты**. Legacy Codex OAuth,
+  `backend-api/wham/usage` и файлы Codex не используются.
 
 ## Обновление
 ```bat
@@ -84,21 +126,27 @@ node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\scripts\uninstall-win.mjs"
 - DPAPI привязан к пользователю Windows: перенос `state.json` на другого пользователя невозможен.
 - Client binding не является криптографической аттестацией.
 - Бейдж плана появляется после входа, выполненного этой версией (claim `chatgpt_plan_type`).
-- Встроенного индикатора плана у composer ZCode нет; статус — в консоли и командах плагина.
+  Для старого аккаунта без claim показывается «Используется ChatGPT» без названия плана.
+- Числовой остаток квоты ChatGPT недоступен: официальная страница usage открывается из view;
+  локальная статистика токенов — не квота.
 - Использование только со своей подпиской, без передачи аккаунтов/токенов и обхода лимитов.
 
 ## Тесты
 ```bat
 npm test
 ```
-41/41: базовые, Windows/DPAPI, consent/binding, совместимость ZCode 4.0.0, локализация.
+63/63: базовые, Windows/DPAPI, consent/binding, совместимость ZCode 4.0.0, локализация,
+журнал `usage.jsonl`, агрегаты 5ч/24ч/7д, HTTP 429 и SSE `response.failed`, plugin-status без секретов,
+нестриминговые клиенты, обработка `response.incomplete` и тайм-аутов.
 
 ---
 
 ## English summary
-Windows build of the local ChatGPT subscription bridge for ZCode Desktop 4.0.0 (based on
+Windows build of the local ChatGPT subscription bridge for ZCode Desktop 4.0.0/4.1.2+ (based on
 weixshaw/zcode-chatgpt-bridge v0.1.1, MIT). No ZCode modification: add an **OpenAI Responses**
-provider at `http://127.0.0.1:19781/v1` with the local key from the console.
+provider at `http://127.0.0.1:19781/v1` with the local key from the console. ZCode 4.1.2+ also gets a
+provider-aware `composer.status` indicator and a quota-page view. Local `usage.jsonl` statistics
+(5h/24h/7d by model) are not remaining subscription quota; prompts and tokens are never logged.
 Install: `npm install --omit=dev --ignore-scripts && node scripts/install-win.mjs`.
 Console languages: Russian (default) / English / 中文. Credentials are DPAPI-protected.
-Tests: 41/41. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Tests: 63/63. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

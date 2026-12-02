@@ -20,6 +20,38 @@
     "russian",
     "localization"
   ],
+  "extension": {
+    "engines": {
+      "zcode": "^1.4.0"
+    },
+    "main": "./extension.mjs",
+    "activationEvents": ["onAvailable"],
+    "contributes": {
+      "commands": [
+        {
+          "id": "plan-status",
+          "title": "ChatGPT plan status"
+        }
+      ],
+      "views": [
+        {
+          "id": "usage",
+          "title": "ChatGPT: квота и статистика"
+        }
+      ]
+    }
+  },
+  "slots": {
+    "composer.status": [
+      {
+        "id": "plan",
+        "icon": "gauge",
+        "target": {
+          "command": "plan-status"
+        }
+      }
+    ]
+  },
   "commands": "./commands",
   "homepage": "https://github.com/weixshaw/zcode-chatgpt-bridge",
   "repository": "https://github.com/weixshaw/zcode-chatgpt-bridge"

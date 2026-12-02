@@ -32,6 +32,49 @@ async function copy(value) {
   try { await navigator.clipboard.writeText(value); notice(uiT(locale, 'notice.copied')); }
   catch { notice(uiT(locale, 'notice.clipboard'), true); }
 }
+const USAGE_WINDOW_LABELS = { '5h': 'usage.window5h', '24h': 'usage.window24h', '7d': 'usage.window7d' };
+const USAGE_METRICS = [['inputTokens', 'usage.input'], ['cachedTokens', 'usage.cached'], ['outputTokens', 'usage.output'], ['reasoningTokens', 'usage.reasoning']];
+function usageNumber(value) { return Number.isFinite(value) ? new Intl.NumberFormat(locale).format(value) : uiT(locale, 'usage.na'); }
+function usageMetric(window, key) {
+  const total = window.totals?.[key];
+  if (!Number.isFinite(total)) return uiT(locale, 'usage.na');
+  const measured = window.coverage?.[key];
+  const text = usageNumber(total);
+  return Number.isInteger(measured) && measured < window.requests ? `${text} · ${uiT(locale, 'usage.coverage', { count: measured, total: window.requests })}` : text;
+}
+function renderUsage(data) {
+  const root = $('usage'); root.replaceChildren();
+  for (const window of data.windows) {
+    const card = document.createElement('article'); card.className = 'usage-card';
+    const head = document.createElement('div'); head.className = 'usage-head';
+    const title = document.createElement('h3'); title.textContent = uiT(locale, USAGE_WINDOW_LABELS[window.id] || `usage.window${window.id}`);
+    const meta = document.createElement('p'); meta.className = 'usage-meta';
+    meta.textContent = `${uiT(locale, 'usage.requests')}: ${window.requests} · ${uiT(locale, 'usage.completed')}: ${window.completed} · ${uiT(locale, 'usage.failed')}: ${window.failed}${window.quotaExceeded ? ` · ${uiT(locale, 'usage.quota')}: ${window.quotaExceeded}` : ''}`;
+    head.append(title, meta); card.append(head);
+    if (!window.byModel?.length) {
+      const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = uiT(locale, 'usage.empty'); card.append(empty);
+    } else {
+      const table = document.createElement('table'); table.className = 'usage-table';
+      const thead = document.createElement('thead'); const hr = document.createElement('tr');
+      for (const label of ['usage.model', 'usage.requests', 'usage.input', 'usage.cached', 'usage.output', 'usage.reasoning']) { const th = document.createElement('th'); th.textContent = uiT(locale, label); hr.append(th); }
+      thead.append(hr); table.append(thead);
+      const tbody = document.createElement('tbody');
+      for (const row of window.byModel) {
+        const tr = document.createElement('tr');
+        const model = document.createElement('td'); model.textContent = row.model; tr.append(model);
+        const requests = document.createElement('td'); requests.textContent = usageNumber(row.requests); tr.append(requests);
+        for (const [key] of USAGE_METRICS) { const cell = document.createElement('td'); cell.textContent = usageMetric({ ...row, requests: row.requests }, key); tr.append(cell); }
+        tbody.append(tr);
+      }
+      table.append(tbody); card.append(table);
+    }
+    root.append(card);
+  }
+}
+async function loadUsage() {
+  try { renderUsage(await api('/api/usage')); }
+  catch (e) { $('usage').textContent = e.message; }
+}
 async function models(force = false) {
   const data = await api('/api/models' + (force ? '?refresh=1' : '')); $('models').replaceChildren();
   for (const model of data.models) {
@@ -65,6 +108,7 @@ async function refresh() {
   $('completed').textContent = status.stats.completed; $('active').textContent = status.activeRequests;
   $('lastResult').textContent = status.stats.lastError || (status.stats.completed ? uiT(locale, 'metrics.ok') : uiT(locale, 'metrics.waiting'));
   if (status.stats.lastRequest) $('lastDetail').textContent = `${status.stats.lastRequest.model} · ${(status.stats.lastRequest.durationMs / 1000).toFixed(1)} s`;
+  await loadUsage();
   if (activeId !== active?.id) { catalogLoaded = false; activeId = active?.id; $('models').textContent = uiT(locale, 'models.empty'); }
   if (active && !catalogLoaded) { try { await models(); } catch (e) { catalogLoaded = true; notice(e.message, true); } }
 }

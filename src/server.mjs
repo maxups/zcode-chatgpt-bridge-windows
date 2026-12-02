@@ -1,16 +1,20 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { AuthManager } from './auth.mjs';
 import { Upstream } from './upstream.mjs';
 import { normalizeRequest, HistoryCache, sseEvents } from './adapter.mjs';
 import { BridgeError, safeError, createNetwork } from './network.mjs';
-import { VERSION } from './store.mjs';
-import { configureZCode } from './zcode-config.mjs';
+import { VERSION, atomicJson } from './store.mjs';
+import { configureZCode, PROVIDER_ID } from './zcode-config.mjs';
 import { evaluateClientBinding, lookupClientExecutable } from './client-binding.mjs';
 import { PROVIDER_NAME, errorMessage, normalizeLocale } from './i18n.mjs';
+import { UsageLog } from './usage.mjs';
+import { createDiagnostics, loadDiagnosticsKey } from './diagnostics.mjs';
 
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
+const QUOTA_CODE = /(?:subscription_sharing_usage_limit_exceeded|usage_limit|quota|rate_limit)/i;
 
 const PUBLIC = new URL('../public/', import.meta.url);
 const equal = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -32,7 +36,64 @@ export async function startBridge({ store, network = createNetwork(), port = sto
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
   const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
+  const usage = new UsageLog(store.dir);
+  const diagnostics = createDiagnostics(await loadDiagnosticsKey(store.dir));
+  const diagnosticSessions = new Map();
+  // Independent opt-in flags (documented Responses API fields only). Default OFF.
+  const cacheKeyEnabled = process.env.ZCODE_BRIDGE_CACHE_KEY === '1';
+  let cacheDiagnosticsActive = process.env.ZCODE_BRIDGE_CACHE_DIAGNOSTICS === '1';
+  const cacheDiagnosticsBaselines = new Map();
   let origin;
+  let pluginStatusTimer;
+  let usageWrites = Promise.resolve();
+  function authorizedAccount() {
+    const account = auth.account();
+    if (!account?.accessToken) return null;
+    const scopes = Array.isArray(account.scopes) ? account.scopes : [];
+    // Older records may predate stored scopes; an access token is enough then.
+    if (scopes.length && (!scopes.includes('chatgpt.tokens.use.direct') || !scopes.includes('resource.invoke'))) return null;
+    return account;
+  }
+  async function writePluginStatus(stopped = false) {
+    const account = stopped ? null : authorizedAccount();
+    await atomicJson(join(store.dir, 'plugin-status.json'), {
+      authorized: !!account,
+      planType: account?.planType ?? null,
+      providerId: PROVIDER_ID,
+      providerName: PROVIDER_NAME,
+      usageUrl: USAGE_URL,
+      port: origin ? Number(new URL(origin).port) : store.state.port,
+      updatedAt: new Date().toISOString()
+    });
+  }
+  async function writeUsageSummary() {
+    await atomicJson(join(store.dir, 'usage-summary.json'), await usage.summary());
+  }
+  function queueSummary() {
+    usageWrites = usageWrites.catch(() => {}).then(() => writeUsageSummary()).catch(() => {});
+    return usageWrites;
+  }
+  async function flushUsage() {
+    while (true) {
+      const pending = usageWrites;
+      await pending.catch(() => {});
+      if (pending === usageWrites) break;
+    }
+    await usage.queue.catch(() => {});
+  }
+  function tokenMetrics(source) {
+    const value = source && typeof source === 'object' ? source : {};
+    const writeDetails = value.input_tokens_details?.cache_write_tokens_details ?? value.cache_write_tokens_details;
+    return {
+      inputTokens: value.input_tokens,
+      cachedTokens: value.input_tokens_details?.cached_tokens,
+      outputTokens: value.output_tokens,
+      reasoningTokens: value.output_tokens_details?.reasoning_tokens,
+      cacheWriteTokens: value.cache_write_tokens,
+      cacheWriteTtl30mTokens: writeDetails?.ttl_30m_tokens,
+      cacheWriteTtl12hTokens: writeDetails?.ttl_12h_tokens
+    };
+  }
   const server = createServer(async (req, res) => {
     res.setHeader('cache-control', 'no-store'); res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
     res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -43,14 +104,14 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (req.headers.host !== new URL(origin).host) throw new BridgeError(403, 'invalid_host', '请使用 127.0.0.1 本地地址。');
       if (req.headers.origin && req.headers.origin !== origin) throw new BridgeError(403, 'invalid_origin', '拒绝跨站请求。');
       const url = new URL(req.url, origin); const path = url.pathname;
-      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION });
+      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION, cacheDiagnostics: cacheDiagnosticsActive, cacheKey: cacheKeyEnabled });
       if (req.method === 'GET' && ['/', '/app.js', '/i18n.js', '/style.css'].includes(path)) {
         const file = path === '/' ? 'index.html' : path.slice(1);
         const content = await readFile(new URL(file, PUBLIC));
         res.writeHead(200, { 'content-type': file.endsWith('.html') ? 'text/html; charset=utf-8' : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8' }); res.end(content); return;
       }
       if (req.method === 'GET' && path === '/auth/callback') {
-        try { await auth.callback(url.searchParams); for (const c of active) c.abort(); history.clear(); upstream.catalogs.clear(); res.writeHead(303, { location: '/?login=success' }); res.end(); }
+        try { await auth.callback(url.searchParams); for (const c of active) c.abort(); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); res.writeHead(303, { location: '/?login=success' }); res.end(); }
         catch (e) { const error = safeError(e); stats.lastError = error.code; res.writeHead(error.status, { 'content-type': 'text/plain; charset=utf-8' }); res.end(`${error.message}\n请回到桥接控制页重新开始登录。`); }
         return;
       }
@@ -69,6 +130,7 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         }
       }
       if (req.method === 'GET' && path === '/api/status') return json(res, 200, { version: VERSION, locale: store.state.locale, accounts: auth.list(), pendingLogin: !!auth.pending && auth.pending.expiresAt > Date.now(), consentBackground: store.state.consentBackground === true, clientBinding: store.state.clientBinding, usageUrl: USAGE_URL, stats, baseUrl: `${origin}/v1`, activeRequests: active.size });
+      if (req.method === 'GET' && path === '/api/usage') return json(res, 200, await usage.summary());
       if (req.method === 'GET' && path === '/api/setup') return json(res, 200, { providerName: PROVIDER_NAME, baseUrl: `${origin}/v1`, apiFormat: 'openai-responses', localApiKey: store.state.localApiKey, locale: store.state.locale, consentBackground: store.state.consentBackground === true, usageUrl: USAGE_URL });
       if (req.method === 'POST' && path === '/api/locale') { const body = await readBody(req); store.state.locale = normalizeLocale(body.locale); await store.save(); return json(res, 200, { ok: true, locale: store.state.locale }); }
       if (req.method === 'POST' && path === '/api/consent') { const body = await readBody(req); const next = body.background === true; store.state.consentBackground = next; await store.save();
@@ -78,8 +140,8 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         return json(res, 200, { ok: true, consentBackground: next, stoppedBackgroundRequests: stopped }); }
       if (req.method === 'POST' && path === '/api/zcode/configure') { await readBody(req); const models = await upstream.models(); return json(res, 200, await configureZCode(store, { baseUrl: `${origin}/v1`, apiKey: store.state.localApiKey, models })); }
       if (req.method === 'POST' && path === '/api/login') { const body = await readBody(req); return json(res, 200, { url: auth.begin(body.accountId, origin) }); }
-      if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, result); }
-      if (req.method === 'POST' && path === '/api/select') { const body = await readBody(req); for (const c of active) c.abort(); await auth.select(body.accountId); history.clear(); upstream.catalogs.clear(); return json(res, 200, { ok: true }); }
+      if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, result); }
+      if (req.method === 'POST' && path === '/api/select') { const body = await readBody(req); for (const c of active) c.abort(); await auth.select(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, { ok: true }); }
       if (req.method === 'GET' && ['/api/models', '/v1/models'].includes(path)) {
         const models = await upstream.models(url.searchParams.get('refresh') === '1');
         return json(res, 200, path === '/v1/models' ? { object: 'list', data: models.map(m => ({ id: m.id, object: 'model', owned_by: 'openai', created: 0 })) } : { models });
@@ -88,26 +150,76 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (req.method === 'POST' && path === '/v1/responses') {
         if (active.size >= 8) throw new BridgeError(429, 'too_many_requests', '本地同时请求达到上限，请稍后重试。');
         const input = await readBody(req); const accountId = store.state.activeAccount;
-        // ZCode background requests (session titles, memory extraction) arrive as
-        // non-streaming calls; main turns always stream. SIWC requires explicit
-        // consent for plan use in the background, so non-streaming requests are
-        // gated on consentBackground and aborted when consent is revoked.
-        const background = input?.stream === false;
+        // Responses API default is stream=false. ZCode's auxiliary calls (session
+        // title, memory extraction, WebFetch processing, memory recall) omit the
+        // field, so they are non-streaming. The bridge cannot identify the caller's
+        // operation, therefore a conservative policy applies: every non-streaming
+        // request needs explicit background consent and is rejected before any
+        // upstream call. reasoning=none is NOT used as a background signal.
+        const wantsStream = input?.stream === true;
+        const background = !wantsStream;
         if (background && store.state.consentBackground !== true)
           throw new BridgeError(403, 'background_consent_required', '后台请求需要先在控制台同意使用 ChatGPT 套餐。');
         const prior = history.get(accountId, input.previous_response_id);
         const { body, omitted } = normalizeRequest(input, prior);
+        const sessionKey = diagnostics.sessionHash(input);
+        const comboKey = `${accountId}|${body.model}|${sessionKey}|${body.reasoning?.effort ?? ''}|${diagnostics.hashJson(body.tools ?? null)}`;
+        let cacheKeyInjected = false;
+        let cacheDiagnosticsRequested = false;
+        let cacheDiagnosticsRejected = false;
+        if (cacheKeyEnabled && (body.prompt_cache_key === undefined || body.prompt_cache_key === null)) { body.prompt_cache_key = sessionKey; cacheKeyInjected = true; }
+        if (cacheDiagnosticsActive) {
+          const baseline = cacheDiagnosticsBaselines.get(comboKey);
+          if (baseline) { body.prompt_cache_options = { ...(body.prompt_cache_options || {}), comparison_response_id: baseline }; cacheDiagnosticsRequested = true; }
+        }
+        const previousSession = diagnosticSessions.get(sessionKey);
+        const diag = diagnostics.build({ raw: input, body, omitted, historyCount: prior.length, previousInputHashes: previousSession?.inputHashes });
+        diagnosticSessions.set(sessionKey, { inputHashes: diag.inputHashes, at: Date.now() });
+        if (diagnosticSessions.size > 128) {
+          const oldest = [...diagnosticSessions.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+          diagnosticSessions.delete(oldest[0]);
+        }
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
         active.add(controller); if (background) backgrounds.add(controller);
         const started = Date.now(); let terminal = false; let complete; let heartbeat;
+        let failureCode; let failureStatus = 502; let failureQuota = false; let failureCounted = false; let failureUsage; let usageLogged = false;
+        let cacheDiagnostics = null;
         const outputItems = new Map();
+        const requestUsage = (httpStatus, errorCode, sourceUsage, quotaExceeded = false) => {
+          if (usageLogged) return;
+          usageLogged = true;
+          const entry = {
+            ts: new Date().toISOString(),
+            model: body.model,
+            durationMs: Date.now() - started,
+            mode: background ? 'background' : 'foreground',
+            httpStatus
+          };
+          if (typeof body.reasoning?.effort === 'string' && body.reasoning.effort) entry.reasoningEffort = body.reasoning.effort;
+          for (const [key, value] of Object.entries(tokenMetrics(sourceUsage))) if (Number.isFinite(value)) entry[key] = value;
+          if (errorCode) entry.errorCode = String(errorCode).slice(0, 100);
+          if (quotaExceeded) entry.quotaExceeded = true;
+          Object.assign(entry, diag);
+          entry.cacheKeyInjected = cacheKeyInjected;
+          entry.cacheDiagnosticsRequested = cacheDiagnosticsRequested;
+          entry.cacheDiagnosticsRejected = cacheDiagnosticsRejected;
+          if (cacheDiagnostics && typeof cacheDiagnostics === 'object') {
+            if (typeof cacheDiagnostics.type === 'string') entry.cacheDiagnosticType = cacheDiagnostics.type.slice(0, 64);
+            if (typeof cacheDiagnostics.reason === 'string') entry.cacheDiagnosticReason = cacheDiagnostics.reason.slice(0, 128);
+            if (Number.isFinite(cacheDiagnostics.comparison_reusable_tokens)) entry.comparisonReusableTokens = cacheDiagnostics.comparison_reusable_tokens;
+            if (Number.isFinite(cacheDiagnostics.cache_missed_tokens)) entry.cacheMissedTokens = cacheDiagnostics.cache_missed_tokens;
+          }
+          usageWrites = usageWrites.catch(() => {}).then(() => usage.record(entry)).then(() => writeUsageSummary()).catch(() => {});
+        };
         try {
           const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
           // Some official edge responses omit Content-Type while returning valid SSE.
           // An explicit incompatible type is rejected; otherwise the SSE parser validates every frame.
           const contentType = response.headers.get('content-type');
           if (contentType && !contentType.includes('text/event-stream')) throw new BridgeError(502, 'sse_expected', '上游未返回流式响应。');
-          if (input.stream !== false) { res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' }); res.flushHeaders(); heartbeat = setInterval(() => { if (!res.destroyed && !res.writableNeedDrain) res.write(': keepalive\n\n'); }, 20_000); heartbeat.unref(); }
+          // Upstream is always asked to stream (adapter forces stream:true/store:false);
+          // non-streaming clients get the collected response.completed as JSON.
+          if (wantsStream) { res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' }); res.flushHeaders(); heartbeat = setInterval(() => { if (!res.destroyed && !res.writableNeedDrain) res.write(': keepalive\n\n'); }, 20_000); heartbeat.unref(); }
           for await (const value of sseEvents(response.body)) {
             if (value.type === 'response.output_item.done' && Number.isInteger(value.output_index) && value.item) outputItems.set(value.output_index, value.item);
             if (value.type === 'response.completed') {
@@ -116,21 +228,64 @@ export async function startBridge({ store, network = createNetwork(), port = sto
               // Completed item events are the authoritative content in that case.
               if (!value.response.output.length && outputItems.size) value.response.output = [...outputItems.entries()].sort((a,b) => a[0]-b[0]).map(([,item]) => item);
               complete = value.response;
+              cacheDiagnostics = complete.prompt_cache_diagnostics ?? null;
+              if (cacheDiagnosticsActive && complete.id) {
+                cacheDiagnosticsBaselines.set(comboKey, complete.id);
+                if (cacheDiagnosticsBaselines.size > 256) cacheDiagnosticsBaselines.delete(cacheDiagnosticsBaselines.keys().next().value);
+              }
               history.set(accountId, complete.id, body.input, complete.output);
               terminal = true;
+              requestUsage(200, undefined, complete.usage);
             }
             if (['response.failed', 'response.incomplete', 'error'].includes(value.type)) {
-              terminal = true; stats.failed++; stats.lastError = value.response?.error?.code || value.code || value.type;
+              failureCode = String(value.response?.error?.code || value.code || value.type || 'response_failed').slice(0, 100);
+              // Preserve the documented incomplete reason (for example max_output_tokens)
+              // instead of collapsing every truncation into one opaque code.
+              const reason = value.type === 'response.incomplete' ? value.response?.incomplete_details?.reason : null;
+              if (typeof reason === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(reason)) failureCode = `incomplete_${reason}`.slice(0, 100);
+              failureQuota = QUOTA_CODE.test(failureCode) || value.response?.error?.status === 429 || value.status === 429;
+              failureStatus = failureQuota ? 429 : 502;
+              if (failureQuota) { value.manage_usage_url = USAGE_URL; value.status = 429; }
+              terminal = true; stats.failed++; failureCounted = true; stats.lastError = failureCode;
+              failureUsage = value.response?.usage;
             }
-            if (input.stream !== false && !event(res, value)) await drained(res);
+            if (wantsStream && !event(res, value)) await drained(res);
             if (terminal) break;
           }
           if (!terminal) throw new BridgeError(502, 'stream_interrupted', '流式响应未收到完成事件。请重试。');
           if (complete) { stats.completed++; stats.lastError = null; }
           stats.lastRequest = { model: body.model, durationMs: Date.now() - started, completed: !!complete, omitted };
-          if (input.stream === false) { if (!complete) throw new BridgeError(502, 'response_failed', '推理未完成，请检查 ChatGPT 授权与用量。'); json(res, 200, complete); }
-          else res.end();
-        } catch (e) { if (controller.signal.aborted) stats.cancelled++; else { stats.failed++; stats.lastError = safeError(e).code; } throw e; }
+          if (!wantsStream) {
+            // Non-streaming client: only a completed response is a successful JSON reply.
+            // A failed or incomplete upstream stream becomes an HTTP error so the client
+            // does not treat an empty envelope as a finished turn.
+            if (!complete) {
+              requestUsage(failureStatus, failureCode || 'response_failed', failureUsage, failureQuota);
+              throw new BridgeError(failureStatus, failureCode || 'response_failed', errorMessage(store.state.locale, failureCode || 'response_failed'));
+            }
+            json(res, 200, complete);
+          } else {
+            // Streaming clients already received the terminal SSE event; record it once.
+            if (!complete && failureCode) requestUsage(200, failureCode, failureUsage, failureQuota);
+            res.end();
+          }
+        } catch (e) {
+          if (controller.signal.aborted) { stats.cancelled++; requestUsage(499, 'cancelled'); }
+          else {
+            // The overall request budget elapsed (AbortSignal.timeout) or the
+            // upstream socket timed out: surface 504 instead of a generic 502.
+            const timedOut = ['TimeoutError', 'AbortError', 'HeadersTimeoutError', 'BodyTimeoutError'].includes(e?.name);
+            const normalized = timedOut ? new BridgeError(504, 'request_timeout', errorMessage(store.state.locale, 'request_timeout')) : e;
+            const error = safeError(normalized);
+            // SIWC may reject the documented diagnostics parameter; disable without retrying.
+            if (cacheDiagnosticsRequested && error.status === 400) { cacheDiagnosticsActive = false; cacheDiagnosticsRejected = true; }
+            if (!failureCounted) stats.failed++;
+            stats.lastError = error.code;
+            requestUsage(error.status, error.code, undefined, error.status === 429 || QUOTA_CODE.test(error.code));
+            if (timedOut) throw normalized;
+          }
+          throw e;
+        }
         finally { clearInterval(heartbeat); active.delete(controller); backgrounds.delete(controller); }
         return;
       }
@@ -160,5 +315,17 @@ export async function startBridge({ store, network = createNetwork(), port = sto
   server.requestTimeout = 60_000; server.headersTimeout = 15_000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
   origin = `http://127.0.0.1:${server.address().port}`;
-  return { server, origin, auth, upstream, history, stats, close: async () => { for (const c of active) c.abort(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } };
+  await writePluginStatus().catch(() => {});
+  await writeUsageSummary().catch(() => {});
+  pluginStatusTimer = setInterval(() => { writePluginStatus().catch(() => {}); queueSummary(); }, 30_000);
+  pluginStatusTimer.unref?.();
+  return { server, origin, auth, upstream, history, stats, usage, flushUsage, close: async () => {
+    clearInterval(pluginStatusTimer);
+    for (const c of active) c.abort();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await flushUsage();
+    await writeUsageSummary().catch(() => {});
+    await writePluginStatus(true).catch(() => {});
+  } };
 }

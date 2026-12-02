@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPT: квота и локальная статистика</title>
+<style>
+  :root{color-scheme:light dark;--ink:#172b27;--muted:#68736b;--paper:#f4f2e9;--line:#d5d8c9;--green:#215845;--white:#fffef8}
+  body{margin:0;padding:22px;background:var(--paper);color:var(--ink);font:14px/1.6 "Avenir Next","PingFang SC","Noto Sans CJK SC",sans-serif}
+  h1{font-size:20px;margin:0 0 8px;letter-spacing:-.4px}
+  h2{font-size:15px;margin:24px 0 8px}
+  p{color:var(--muted);margin:0 0 14px}
+  a.button{display:inline-block;background:var(--green);color:#fff;text-decoration:none;padding:10px 16px;font-weight:600}
+  a.button:focus-visible,button:focus-visible{outline:3px solid #84a649;outline-offset:3px}
+  .url{display:flex;gap:8px;align-items:center;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
+  code{font:12px "SFMono-Regular",Consolas,monospace;overflow-wrap:anywhere;color:var(--ink)}
+  button{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--white);color:var(--green);padding:6px 10px;cursor:pointer}
+  .note{font-size:12px;margin-top:16px}
+  .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  .card{border:1px solid var(--line);background:var(--white);padding:12px;min-width:0}
+  .card h3{margin:0;font-size:13px}
+  .card .meta{margin:4px 0 8px;font-size:10px;color:var(--muted)}
+  table{width:100%;border-collapse:collapse;font-size:10px}
+  th,td{text-align:right;padding:5px 3px;border-top:1px solid var(--line);white-space:nowrap}
+  th:first-child,td:first-child{text-align:left;overflow:hidden;text-overflow:ellipsis;max-width:92px}
+  th{color:var(--muted);font-weight:600}
+  td{font-variant-numeric:tabular-nums}
+  .muted{color:var(--muted);font-size:11px}
+  @media(max-width:760px){.stats{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+  <h1>Квота и локальная статистика</h1>
+  <p>Официальная страница OpenAI показывает лимиты и использование подписки. Локальная статистика ниже — только расход токенов по фактическим ответам моста.</p>
+  <a class="button" href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Открыть страницу usage ↗</a>
+  <div class="url"><code id="url">https://chatgpt.com/settings/usage</code><button id="copy" type="button">Копировать</button></div>
+
+  <h2>Локальная статистика токенов</h2>
+  <p class="note">Это не остаток подписочной квоты. Учитываются только фактические <code>response.completed</code>; отсутствующие метрики не заменяются нулями.</p>
+  <div id="stats" class="stats"><p class="muted">Загрузка…</p></div>
+
+  <!--USAGE_DATA-->
+  <script>
+    const DATA = window.__USAGE_DATA__ || null;
+    const statsEl = document.getElementById('stats');
+    const WINDOW_LABELS = { '5h': 'Последние 5 часов', '24h': 'Последние 24 часа', '7d': 'Последние 7 дней' };
+    const METRICS = [['inputTokens', 'Вход'], ['cachedTokens', 'Кэш'], ['outputTokens', 'Выход'], ['reasoningTokens', 'Reasoning']];
+    const fmt = (value) => Number.isFinite(value) ? new Intl.NumberFormat('ru-RU').format(value) : '—';
+    const metric = (row, key) => {
+      const total = row.totals?.[key];
+      if (!Number.isFinite(total)) return '—';
+      const measured = row.coverage?.[key];
+      return Number.isInteger(measured) && measured < row.requests ? `${fmt(total)} (${measured}/${row.requests})` : fmt(total);
+    };
+    function render(data) {
+      statsEl.replaceChildren();
+      if (!data?.windows?.length) {
+        const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = 'Запросов с метриками пока нет. Нажмите индикатор ещё раз после завершённого запроса.'; statsEl.append(empty); return;
+      }
+      for (const window of data.windows) {
+        const card = document.createElement('article'); card.className = 'card';
+        const title = document.createElement('h3'); title.textContent = WINDOW_LABELS[window.id] || window.id; card.append(title);
+        const meta = document.createElement('p'); meta.className = 'meta';
+        meta.textContent = `Запросов: ${window.requests} · Завершено: ${window.completed} · Ошибок: ${window.failed}${window.quotaExceeded ? ` · Лимит: ${window.quotaExceeded}` : ''}`;
+        card.append(meta);
+        if (!window.byModel?.length) { const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = 'Нет данных.'; card.append(empty); statsEl.append(card); continue; }
+        const table = document.createElement('table'); const thead = document.createElement('thead'); const hr = document.createElement('tr');
+        for (const label of ['Модель', 'Запросов', ...METRICS.map(([, name]) => name)]) { const th = document.createElement('th'); th.textContent = label; hr.append(th); }
+        thead.append(hr); table.append(thead); const tbody = document.createElement('tbody');
+        for (const row of window.byModel) {
+          const tr = document.createElement('tr');
+          const cells = [row.model, fmt(row.requests), ...METRICS.map(([key]) => metric(row, key))];
+          for (const value of cells) { const td = document.createElement('td'); td.textContent = String(value); tr.append(td); }
+          tbody.append(tr);
+        }
+        table.append(tbody); card.append(table); statsEl.append(card);
+      }
+    }
+    if (DATA) render(DATA);
+    else statsEl.textContent = 'Снимок ещё не создан. Нажмите индикатор в composer, чтобы обновить статистику.';
+    document.getElementById('copy').addEventListener('click', async () => {
+      const button = document.getElementById('copy');
+      try { await navigator.clipboard.writeText(document.getElementById('url').textContent); button.textContent = 'Скопировано'; }
+      catch { button.textContent = 'Скопируйте вручную'; }
+    });
+  </script>
+</body>
+</html>

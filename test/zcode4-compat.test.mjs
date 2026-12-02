@@ -72,11 +72,12 @@ test('ZCode 4.0.0 full-history request: forces store:false/stream:true, namespac
 
 test('ZCode 4.0.0 multi-turn MCP via full history (no previous_response_id) streams and completes', async t => {
   const { calls, req } = await fixture(t, (_u, _i, n) => stream([complete('r' + n, [msg('echo returned lab-ping')])]));
-  const turn1 = await req('/v1/responses', { model: 'm', input: 'call echo', tools: [{ type: 'function', name: 'mcp__lab8081__echo', parameters: { type: 'object' } }] });
+  const turn1 = await req('/v1/responses', { model: 'm', stream: true, input: 'call echo', tools: [{ type: 'function', name: 'mcp__lab8081__echo', parameters: { type: 'object' } }] });
   assert.equal(turn1.status, 200);
   assert.ok((await turn1.text()).includes('response.completed'));
   const turn2 = await req('/v1/responses', {
     model: 'm',
+    stream: true,
     input: [
       { type: 'message', role: 'user', content: 'call echo' },
       { type: 'function_call', name: 'mcp__lab8081__echo', call_id: 'c1', arguments: '{"text":"lab-ping"}' },

@@ -17,14 +17,14 @@ function connected(store) {
   store.state.activeAccount = 'a';
   store.state.accounts.a = { clientId: 'issued', subject: 'u', accessToken: 'fake-access', refreshToken: 'fake-refresh', scopes: scopes.split(' '), expiresAt: Date.now() + 3600_000 };
 }
-async function fixture(t) {
+async function fixture(t, cleanup = true) {
   const dir = await mkdtemp(join(tmpdir(), 'zcode-win-test-'));
   const store = await loadStore(dir);
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  if (cleanup) t.after(() => rm(dir, { recursive: true, force: true }));
   return { dir, store };
 }
 async function serverFixture(t, network) {
-  const { dir, store } = await fixture(t);
+  const { dir, store } = await fixture(t, false);
   connected(store); store.state.consentBackground = true; store.state.clientBinding = { mode: 'off', allow: [] };
   const app = await startBridge({ store, network, port: 0 });
   t.after(async () => { await app.close(); await rm(dir, { recursive: true, force: true }); });
