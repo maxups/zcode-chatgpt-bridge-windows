@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 // Only structured transport metadata is stored. Authorization tokens, request
 // bodies, response bodies and provider messages are never accepted here.
-const EVENTS = new Set(['transport_response', 'transport_error', 'ws_connected', 'ws_disconnected', 'ws_request', 'ws_completed', 'ws_recover', 'ws_event', 'ws_error_unrouted']);
+const EVENTS = new Set(['transport_response', 'transport_error', 'ws_connected', 'ws_disconnected', 'ws_request', 'ws_completed', 'ws_recover', 'ws_event', 'ws_error_unrouted', 'ws_fallback']);
 const PHASES = new Set(['connect', 'request', 'headers', 'stream', 'client']);
 const CODE = /^[a-zA-Z0-9_.:-]{1,100}$/;
 const CONNECTION = /^(?:conn|ws)_[0-9]{1,9}$/;

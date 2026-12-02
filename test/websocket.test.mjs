@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WebSocketServer } from 'ws';
 import { createWebSocketUpstream } from '../src/websocket.mjs';
+import { TransportLog } from '../src/transport-log.mjs';
 import { startBridge } from '../src/server.mjs';
 import { loadStore } from '../src/store.mjs';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 
 // ---- Mock Responses WebSocket server (documented wire format) ----
 function mockWsServer() {
@@ -62,6 +64,16 @@ function mockWsServer() {
       send({ type: 'response.created', response: { id, status: 'in_progress' } });
       send({ type: 'response.in_progress', response: { id, status: 'in_progress' } });
       if (state.behavior.dropAfterInProgress) { state.behavior.dropAfterInProgress = false; socket.close(); return; }
+      if (state.behavior.hold) {
+        // Keep the generation open until the test releases it (one-shot behavior).
+        state.behavior.hold = false;
+        state.holdRelease = () => {
+          state.holdRelease = null;
+          output.forEach((item, i) => send({ type: 'response.output_item.done', output_index: i, item }));
+          send({ type: 'response.completed', response: { id, status: 'completed', model: create.model, output, usage: { input_tokens: fullContext.length * 100, output_tokens: 5, input_tokens_details: { cached_tokens: cachedTokens } } } });
+        };
+        return;
+      }
       output.forEach((item, i) => send({ type: 'response.output_item.done', output_index: i, item }));
       send({ type: 'response.completed', response: { id, status: 'completed', model: create.model, output, usage: { input_tokens: fullContext.length * 100, output_tokens: 5, input_tokens_details: { cached_tokens: cachedTokens } } } });
     });
@@ -80,11 +92,32 @@ function fakeAuth(account = 'a') {
   const state = { activeAccount: account };
   return { store: { state }, token: async () => `token-${state.activeAccount}` };
 }
-async function collect(ws) {
+async function collect(wsPromise) {
+  const ws = await wsPromise;
   const events = [];
   let complete = null;
   for await (const e of ws.events) { events.push(e); if (e.type === 'response.completed') complete = e.response; }
   return { events, complete, diagnostics: ws.diagnostics };
+}
+// ---- Mock HTTP/2 + SSE upstream used for transport fallback integration tests ----
+function fakeNetwork() {
+  return { transportFor: () => null, setPhase: () => {}, health: () => ({}), logTransportError: () => {}, close: async () => {} };
+}
+function fakeUpstream(sseText) {
+  const state = { requests: 0 };
+  return {
+    state,
+    models: async () => [],
+    catalogs: new Map(),
+    request: async () => { state.requests++; return { headers: new Headers({ 'content-type': 'text/event-stream' }), body: Readable.toWeb(Readable.from([sseText])) }; }
+  };
+}
+function httpCompleted(id, text) {
+  const frames = [
+    { type: 'response.created', response: { id, status: 'in_progress' } },
+    { type: 'response.completed', response: { id, status: 'completed', model: 'gpt-5.6-luna', output: [{ type: 'message', id: `msg_${id}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 10, output_tokens: 2, input_tokens_details: { cached_tokens: 0 } } } }
+  ];
+  return frames.map(f => `data: ${JSON.stringify(f)}\n\n`).join('');
 }
 const dev = { type: 'message', role: 'developer', content: 'stable instructions' };
 const user = t => ({ type: 'message', role: 'user', content: t });
@@ -92,7 +125,7 @@ function body(input, extra = {}) { return { model: 'gpt-5.6-luna', store: false,
 
 test('WS first turn sends full context; second turn continues with delta and cache hit', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const t1 = await collect(ws.stream(body([dev, user('hello')]), { accountId: 'a' }));
     assert.equal(t1.diagnostics.fullReplay, true);
@@ -112,7 +145,7 @@ test('WS first turn sends full context; second turn continues with delta and cac
 
 test('WS preserves tool calls and results across continuation', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const tools = [{ type: 'function', name: 'read_file', parameters: { type: 'object' } }];
     const t1 = await collect(ws.stream(body([dev, user('TOOL please')], { tools }), { accountId: 'a' }));
@@ -128,7 +161,7 @@ test('WS preserves tool calls and results across continuation', async () => {
 
 test('WS preserves encrypted reasoning across continuation', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const reasoning = { effort: 'high' };
     const t1 = await collect(ws.stream(body([dev, user('REASON think')], { reasoning }), { accountId: 'a' }));
@@ -173,7 +206,7 @@ test('WS isolates accounts into separate connections', async () => {
 
 test('WS resets continuation when tools change (full replay)', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const t1 = await collect(ws.stream(body([dev, user('x')], { tools: [{ type: 'function', name: 'a', parameters: { type: 'object' } }] }), { accountId: 'a' }));
     const t2input = [dev, user('x'), ...t1.complete.output, user('y')];
@@ -186,7 +219,7 @@ test('WS resets continuation when tools change (full replay)', async () => {
 
 test('WS recovers from previous_response_not_found with a single full replay', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const t1 = await collect(ws.stream(body([dev, user('hello')]), { accountId: 'a' }));
     srv.state.behavior.evictOnce = true; // server evicts the referenced id once
@@ -204,7 +237,7 @@ test('WS recovers from previous_response_not_found with a single full replay', a
 
 test('WS does not auto-retry a disconnected turn; the next request reconnects and full-replays', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     await collect(ws.stream(body([dev, user('first')]), { accountId: 'a' }));
     srv.state.behavior.dropBeforeCreate = true; // drop the connection on the next create
@@ -222,7 +255,7 @@ test('WS does not auto-retry a disconnected turn; the next request reconnects an
 
 test('WS never merges independent sessions with an identical first-turn prefix', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const a = await collect(ws.stream(body([dev, user('same')]), { accountId: 'a' }));
     const b = await collect(ws.stream(body([dev, user('same')]), { accountId: 'a' }));
@@ -235,7 +268,7 @@ test('WS never merges independent sessions with an identical first-turn prefix',
 test('WS uses fullReplay when several completed lanes match ambiguously', async () => {
   const srv = await mockWsServer();
   srv.state.behavior.fixedOutputId = true; // identical outputs -> identical lane contexts
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, continuation: true });
   try {
     const a = await collect(ws.stream(body([dev, user('x')]), { accountId: 'a' }));
     const b = await collect(ws.stream(body([dev, user('x')]), { accountId: 'a' }));
@@ -306,7 +339,7 @@ test('WS cancellation aborts the turn without retry', async () => {
   const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
   try {
     const controller = new AbortController();
-    const stream = ws.stream(body([dev, user('cancel me')]), { accountId: 'a', signal: controller.signal });
+    const stream = await ws.stream(body([dev, user('cancel me')]), { accountId: 'a', signal: controller.signal });
     const iter = stream.events[Symbol.asyncIterator]();
     const first = await iter.next(); // response.created
     assert.equal(first.value.type, 'response.created');
@@ -374,7 +407,7 @@ test('WS logs received server event types and create field metadata safely', asy
 
 test('WS default lane (no stream_id) supports a sequential session', async () => {
   const srv = await mockWsServer();
-  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, defaultLane: true });
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, defaultLane: true, continuation: true });
   try {
     const t1 = await collect(ws.stream(body([dev, user('seq')]), { accountId: 'a' }));
     assert.equal(t1.diagnostics.streamId, null);
@@ -385,6 +418,85 @@ test('WS default lane (no stream_id) supports a sequential session', async () =>
     assert.ok(t2.complete.usage.input_tokens_details.cached_tokens > 0);
     assert.equal(ws.health().defaultLane, true);
   } finally { await ws.close(); await srv.close(); }
+});
+
+// Deterministic WebSocket connect failure: the socket errors before open, no real network.
+const failingConnect = () => {
+  const listeners = new Map();
+  return {
+    addEventListener: (name, fn) => {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+      if (name === 'error') queueMicrotask(() => { for (const f of listeners.get('error')) f(new Error('connect_refused')); });
+    },
+    removeEventListener: () => {},
+    close: () => {}
+  };
+};
+
+test('WS continuation flag OFF (default): every turn is a full replay and named lanes are released', async () => {
+  const srv = await mockWsServer();
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  try {
+    const t1 = await collect(ws.stream(body([dev, user('hello')]), { accountId: 'a' }));
+    assert.equal(t1.diagnostics.continuation, false);
+    const t2input = [dev, user('hello'), ...t1.complete.output, user('again')];
+    const t2 = await collect(ws.stream(body(t2input), { accountId: 'a' }));
+    assert.equal(t2.diagnostics.continuation, false);
+    assert.equal(t2.diagnostics.fullReplay, true);
+    assert.equal(t2.diagnostics.inputItemsSent, 4, 'full context re-sent');
+    assert.equal(srv.state.creates[1].previous_response_id, null);
+    assert.equal(srv.state.creates[1].inputLength, 4);
+    assert.equal(ws.health().continuation, false);
+    assert.equal(ws.health().lanes, 0, 'named lanes are released when continuation is off');
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS continuation OFF + default lane: full context each turn, no stream_id, no previous id', async () => {
+  const srv = await mockWsServer();
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, defaultLane: true });
+  try {
+    const t1 = await collect(ws.stream(body([dev, user('seq')]), { accountId: 'a' }));
+    const t2 = await collect(ws.stream(body([dev, user('seq'), ...t1.complete.output, user('next')]), { accountId: 'a' }));
+    assert.equal(t2.diagnostics.continuation, false);
+    assert.equal(t2.diagnostics.inputItemsSent, 4);
+    assert.equal(srv.state.creates[1].streamId, undefined);
+    assert.equal(srv.state.creates[1].previous_response_id, null);
+    assert.equal(srv.state.creates[1].inputLength, 4);
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS default lane never mixes responses: a concurrent request gets a fallback marker', async () => {
+  const srv = await mockWsServer();
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, defaultLane: true, continuation: true });
+  try {
+    srv.state.behavior.hold = true;
+    const first = collect(ws.stream(body([dev, user('main')]), { accountId: 'a' }));
+    for (let i = 0; i < 150 && srv.state.creates.length < 1; i++) await new Promise(r => setTimeout(r, 20));
+    assert.equal(srv.state.creates.length, 1, 'first create reached the held generation');
+    const second = await ws.stream(body([dev, user('title')]), { accountId: 'a' });
+    assert.equal(second.fallback, true);
+    assert.equal(second.reason, 'default_lane_busy');
+    assert.equal(srv.state.creates.length, 1, 'no second create was sent on the busy default lane');
+    assert.equal(srv.state.connections, 1, 'the overflowed request opened no second connection');
+    srv.state.holdRelease();
+    const r1 = await first;
+    assert.ok(r1.complete);
+    assert.equal(r1.complete.output[0].content[0].text, 'echo:main', 'the held request got only its own answer');
+    // The lane is free again and its continuation chain survived the overflowed turn.
+    const third = await collect(ws.stream(body([dev, user('main'), ...r1.complete.output, user('after')]), { accountId: 'a' }));
+    assert.equal(third.diagnostics.continuation, true);
+    assert.ok(third.complete);
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS connect failure returns a fallback marker instead of an error', async () => {
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), connectImpl: failingConnect });
+  try {
+    const r = await ws.stream(body([dev, user('x')]), { accountId: 'a' });
+    assert.equal(r.fallback, true);
+    assert.equal(r.reason, 'connect_failed');
+  } finally { await ws.close(); }
 });
 
 test('WS endpoint allowlist rejects non-OpenAI hosts by default', () => {
@@ -407,6 +519,7 @@ test('bridge integration: WS flag routes /v1/responses over WebSocket and logs d
   assert.ok(text1.includes('response.completed'));
   const health = await (await fetch(`${app.origin}/health`)).json();
   assert.equal(health.websocket.enabled, true);
+  assert.equal(health.websocket.continuation, false, 'continuation flag defaults to OFF');
   assert.ok(health.websocket.connections >= 1);
   await app.close(); // flush usage + transport logs
   const usage = (await readFile(join(dir, 'usage.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
@@ -417,4 +530,120 @@ test('bridge integration: WS flag routes /v1/responses over WebSocket and logs d
   assert.ok(transport.some(e => e.event === 'ws_completed'));
   // SIWC tool normalization: the adapter wraps flat function tools into a namespace before WS.
   assert.ok(transport.some(e => e.event === 'ws_request' && e.toolTypes === 'namespace'));
+});
+
+// ---- Transport fallback integration: WebSocket -> HTTP/2 + SSE ----
+function bridgeSetup(t, suffix, { defaultLane = false, continuation = false, connectImpl, sseText = httpCompleted('resp_http', 'http answer') } = {}) {
+  return (async () => {
+    const srv = await mockWsServer();
+    const dir = await mkdtemp(join(tmpdir(), `bridge-${suffix}-`));
+    const store = await loadStore(dir);
+    store.state.consentBackground = true; store.state.clientBinding = { mode: 'off', allow: [] };
+    store.state.activeAccount = 'a';
+    store.state.accounts.a = { clientId: 'issued', subject: 'u', accessToken: 'fake', refreshToken: 'fake-r', scopes: ['openid', 'resource.invoke', 'chatgpt.tokens.use.direct'], expiresAt: Date.now() + 3600_000 };
+    const http = fakeUpstream(sseText);
+    const transportLog = new TransportLog(store.dir); // same transport.jsonl the bridge server uses
+    const wsUpstream = createWebSocketUpstream({
+      auth: fakeAuth(),
+      endpoint: srv.url,
+      allowHosts: ['127.0.0.1'],
+      allowPort: true,
+      defaultLane,
+      continuation,
+      log: e => transportLog.record(e),
+      ...(connectImpl ? { connectImpl } : {})
+    });
+    const app = await startBridge({ store, port: 0, network: fakeNetwork(), upstream: http, wsUpstream });
+    const post = (text, extra = {}) => fetch(`${app.origin}/v1/responses`, { method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-luna', stream: true, input: [dev, user(text)], ...extra }) });
+    t.after(async () => {
+      // Close the WS sockets before removing the data dir: a late ws_disconnected
+      // log entry must not append to a deleted transport.jsonl.
+      await app.close().catch(() => {});
+      await wsUpstream.close().catch(() => {});
+      await transportLog.flush();
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await srv.close();
+    });
+    return { srv, app, http, post, dir, transportLog };
+  })();
+}
+async function readJsonl(path) {
+  return (await readFile(path, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+}
+
+test('bridge integration: failed WS connect falls back to HTTP/2 + SSE exactly once', async t => {
+  const { app, http, post, dir, transportLog } = await bridgeSetup(t, 'fb', { connectImpl: failingConnect });
+  const r = await post('fallback turn');
+  const text = await r.text();
+  assert.ok(text.includes('http answer'), 'request served by the HTTP fallback');
+  assert.equal(http.state.requests, 1, 'exactly one HTTP request, no duplication');
+  await app.close(); // flush transport/usage queues before reading
+  await transportLog.flush();
+  const transport = await readJsonl(join(dir, 'transport.jsonl'));
+  assert.ok(transport.some(e => e.event === 'ws_fallback' && e.reason === 'connect_failed'));
+  const usage = await readJsonl(join(dir, 'usage.jsonl'));
+  assert.equal(usage.at(-1).transport, 'http');
+});
+
+test('bridge integration: concurrent default-lane request overflows to HTTP without mixing', async t => {
+  const { srv, app, http, post, dir, transportLog } = await bridgeSetup(t, 'mix', { defaultLane: true, continuation: true });
+  srv.state.behavior.hold = true;
+  const p1 = post('ws turn');
+  for (let i = 0; i < 150 && srv.state.creates.length < 1; i++) await new Promise(r => setTimeout(r, 20));
+  assert.equal(srv.state.creates.length, 1, 'the first create reached the held generation');
+  const p2 = post('http turn');
+  const t2 = await (await p2).text();
+  assert.ok(t2.includes('http answer'), 'concurrent request served by the HTTP fallback');
+  assert.ok(!t2.includes('echo:'), 'no WS answer leaked into the HTTP-fallback response');
+  assert.equal(srv.state.creates.length, 1, 'the busy default lane never received a second create');
+  assert.equal(http.state.requests, 1);
+  srv.state.holdRelease();
+  const t1 = await (await p1).text();
+  assert.ok(t1.includes('echo:ws turn'), 'the held request got only its own WS answer');
+  assert.ok(!t1.includes('http answer'), 'no HTTP answer leaked into the WS response');
+  await app.close(); // flush transport/usage queues before reading
+  await transportLog.flush();
+  const transport = await readJsonl(join(dir, 'transport.jsonl'));
+  assert.ok(transport.some(e => e.event === 'ws_fallback' && e.reason === 'default_lane_busy'));
+  const usage = await readJsonl(join(dir, 'usage.jsonl'));
+  assert.deepEqual(usage.map(e => e.transport).sort(), ['http', 'websocket']);
+});
+
+test('bridge integration: mid-generation WS drop is not retried over HTTP', async t => {
+  const { srv, app, http, post, dir } = await bridgeSetup(t, 'noret', { defaultLane: true });
+  srv.state.behavior.dropAfterInProgress = true;
+  const res = await post('dropped turn');
+  const text = await res.text();
+  assert.ok(text.includes('websocket_disconnected'), 'client sees the disconnect error');
+  assert.equal(http.state.requests, 0, 'a started generation is never re-sent over HTTP');
+  await app.close(); // flush transport/usage queues before reading
+  const usage = await readJsonl(join(dir, 'usage.jsonl'));
+  assert.equal(usage.at(-1).transport, 'websocket');
+  assert.equal(usage.at(-1).errorCode, 'websocket_disconnected');
+});
+
+test('bridge integration: ZCODE_BRIDGE_WS_CONTINUATION enables the flag in health', async t => {
+  process.env.ZCODE_BRIDGE_WEBSOCKET = '1';
+  process.env.ZCODE_BRIDGE_WS_CONTINUATION = '1';
+  let app; let dir; let srv;
+  try {
+    srv = await mockWsServer();
+    dir = await mkdtemp(join(tmpdir(), 'bridge-env-'));
+    const store = await loadStore(dir);
+    store.state.consentBackground = true; store.state.clientBinding = { mode: 'off', allow: [] };
+    store.state.activeAccount = 'a';
+    store.state.accounts.a = { clientId: 'issued', subject: 'u', accessToken: 'fake', refreshToken: 'fake-r', scopes: ['openid', 'resource.invoke', 'chatgpt.tokens.use.direct'], expiresAt: Date.now() + 3600_000 };
+    const http = fakeUpstream(httpCompleted('resp_http', 'x'));
+    app = await startBridge({ store, port: 0, network: fakeNetwork(), upstream: http, websocket: { endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true } });
+    const health = await (await fetch(`${app.origin}/health`)).json();
+    assert.equal(health.websocket.enabled, true);
+    assert.equal(health.websocket.continuation, true);
+    assert.equal(health.websocket.defaultLane, false);
+  } finally {
+    delete process.env.ZCODE_BRIDGE_WEBSOCKET;
+    delete process.env.ZCODE_BRIDGE_WS_CONTINUATION;
+    await app?.close().catch(() => {});
+    if (dir) await rm(dir, { recursive: true, force: true });
+    await srv?.close();
+  }
 });

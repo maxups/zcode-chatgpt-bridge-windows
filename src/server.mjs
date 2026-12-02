@@ -41,7 +41,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
   const wsEnabled = websocket?.enabled ?? process.env.ZCODE_BRIDGE_WEBSOCKET === '1';
   const ownsWs = wsEnabled && !wsUpstream;
-  if (wsEnabled && !wsUpstream) wsUpstream = createWebSocketUpstream({ auth, defaultLane: process.env.ZCODE_BRIDGE_WS_DEFAULT_LANE === '1', ...(websocket ?? {}), log: entry => transportLog.record(entry) });
+  if (wsEnabled && !wsUpstream) wsUpstream = createWebSocketUpstream({ auth, defaultLane: process.env.ZCODE_BRIDGE_WS_DEFAULT_LANE === '1', continuation: process.env.ZCODE_BRIDGE_WS_CONTINUATION === '1', ...(websocket ?? {}), log: entry => transportLog.record(entry) });
   const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
   const usage = new UsageLog(store.dir);
@@ -225,10 +225,15 @@ export async function startBridge({ store, network, port = store.state.port, aut
         try {
           let upstreamEvents;
           if (wsUpstream) {
-            const ws = wsUpstream.stream(body, { signal, accountId, rawInput: input });
-            upstreamEvents = ws.events;
-            wsDiagnostics = ws.diagnostics;
-          } else {
+            // The WebSocket transport serves the turn only when it can prove the request
+            // will be alone on its lane. A busy default lane or a failed connect returns
+            // a fallback marker before anything is sent upstream for this request, so the
+            // HTTP/2 + SSE path takes over without duplicating a started generation.
+            const ws = await wsUpstream.stream(body, { signal, accountId, rawInput: input });
+            if (ws?.fallback) upstreamEvents = null;
+            else { upstreamEvents = ws.events; wsDiagnostics = ws.diagnostics; }
+          }
+          if (!upstreamEvents) {
             const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
             transportContext = network.transportFor?.(response) ?? null;
             network.setPhase?.(transportContext, 'stream');
@@ -309,7 +314,12 @@ export async function startBridge({ store, network, port = store.state.port, aut
           }
           throw e;
         }
-        finally { clearInterval(heartbeat); active.delete(controller); backgrounds.delete(controller); }
+        finally {
+          clearInterval(heartbeat); active.delete(controller); backgrounds.delete(controller);
+          // Release the upstream generator even if the loop exited abnormally, so a
+          // WebSocket lane is never left marked in-flight.
+          try { await upstreamEvents?.return?.(); } catch {}
+        }
         return;
       }
       throw new BridgeError(404, 'not_found', '接口不存在。');

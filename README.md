@@ -22,6 +22,33 @@ ZCode не модифицируется: он подключается как о
   Это не остаток подписочной квоты; промпты, ответы и токены в журнал не пишутся.
 
 ## Что нового
+### 2026-12-02 — WebSocket-транспорт и кэш 99,25%
+- Эксперимент G: Responses WebSocket (default lane) поднял cache hit до **99,25% после
+  прогрева** (34% на HTTP/2 + SSE). Рабочая версия зафиксирована тегом `stable-ws-cache-v1`.
+- Транспорт — официальный публичный режим `wss://api.openai.com/v1/responses` (websocket mode);
+  используется только существующая SIWC-авторизация, без Codex-файлов, `backend-api`
+  и недокументированных заголовков. store:false, HTTP-поля `stream`/`background` не отправляются.
+- Флаги (все opt-in, по умолчанию выключены):
+  - `ZCODE_BRIDGE_WEBSOCKET=1` — включить WebSocket-транспорт (иначе HTTP/2 + SSE);
+  - `ZCODE_BRIDGE_WS_CONTINUATION=1` — continuation через `previous_response_id` (дельта-запросы).
+    При выключенном флаге каждый ход передаёт полный контекст по WebSocket;
+  - `ZCODE_BRIDGE_WS_DEFAULT_LANE=1` — единый lane без `stream_id` для последовательной сессии.
+- Параллельные запросы в default lane не смешиваются: занятый lane не принимает второй
+  запрос, и он прозрачно уходит на резервный HTTP/2 + SSE (событие `ws_fallback` в
+  `transport.jsonl`, причины `connect_failed` / `default_lane_busy`). Начатая генерация
+  никогда не дублируется: fallback происходит только до отправки create.
+- Диагностика в `transport.jsonl`: `ws_connected/ws_disconnected` (close code, очищенная
+  причина ≤120 ASCII-символов, инициатор bridge/server), `ws_request` (continuation,
+  fullReplay, inputItemsSent, createFields, toolTypes), `ws_event` (типы серверных событий),
+  `ws_completed` (cachedTokens/inputTokens/outputTokens), `ws_fallback`. Токены, промпты,
+  история и ответы не пишутся.
+- `/health` показывает `websocket.{enabled,endpoint,defaultLane,continuation,connections,lanes}`.
+- Откат на HTTP/2 + SSE: снять флаг `ZCODE_BRIDGE_WEBSOCKET` и перезапустить задачу
+  «ZCode ChatGPT Bridge» (или `git checkout stable-ws-cache-v1` для возврата кода).
+  `ZCODE_BRIDGE_KEEPALIVE_MS=60000` и `ZCODE_BRIDGE_HTTP2=1` остаются в силе.
+- Тесты: 101/101, включая mock-WS: continuation, изоляция аккаунтов/lanes, busy default lane,
+  fallback без дублирования, обрывы, отмена, близ коды, лимиты.
+
 ### 2026-12-02 — нестриминговые запросы и согласие
 - Отсутствующее поле `stream` трактуется как `stream:false` по спецификации Responses API.
 - Согласие на фоновые запросы проверяется **до обращения к upstream** и по умолчанию выключено.

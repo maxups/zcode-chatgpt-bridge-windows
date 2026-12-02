@@ -1,6 +1,8 @@
-// Responses WebSocket continuation prototype (opt-in via ZCODE_BRIDGE_WEBSOCKET=1).
+// Responses WebSocket transport (opt-in via ZCODE_BRIDGE_WEBSOCKET=1).
 // Documented protocol: https://developers.openai.com/api/docs/guides/websocket-mode
 // SIWC supports connection-local continuation only (preview-limitations). store=false.
+// Continuation (previous_response_id) is a separate opt-in flag
+// (ZCODE_BRIDGE_WS_CONTINUATION=1); with it off every turn sends the full context.
 // This module never reads Codex credentials and never uses backend-api or undocumented headers.
 import WebSocket from 'ws';
 import { BridgeError } from './network.mjs';
@@ -81,6 +83,7 @@ export function createWebSocketUpstream({
   allowHosts = DEFAULT_HOSTS,
   allowPort = false,
   defaultLane = false,
+  continuation = false,
   log = () => {},
   connectImpl = (url, headers) => new WebSocket(url, { headers }),
   now = () => Date.now()
@@ -268,27 +271,41 @@ export function createWebSocketUpstream({
   }
 
   // Returns an async iterable of Responses events for one turn, plus diagnostics.
-  function stream(body, { signal, accountId, rawInput } = {}) {
+  // A busy default lane or a failed connection returns a fallback marker instead:
+  // nothing has been sent upstream for this request at that point, so the caller
+  // can safely serve it over the HTTP/2 + SSE transport without duplicating a
+  // started generation.
+  async function stream(body, { signal, accountId, rawInput } = {}) {
     const account = accountId ?? auth.store.state.activeAccount;
     const model = body.model;
-    const diagnostics = { transport: 'websocket', continuation: false, fullReplay: true, inputItemsSent: body.input.length, cachedTokens: undefined, connectionId: null, streamId: null, reused: false };
+    let conn;
+    try { conn = await getConnection(account, model); }
+    catch {
+      log({ event: 'ws_fallback', reason: 'connect_failed' });
+      return { fallback: true, reason: 'connect_failed' };
+    }
+    let lane = continuation ? matchLane(conn, body) : null;
+    if (!lane) lane = newLane(conn, body);
+    if (lane.inFlight) {
+      // The default lane is shared and its server events are untagged, so two
+      // concurrent requests on it would mix responses. Overflow to the caller
+      // (HTTP/2 + SSE) instead of sharing the lane.
+      log({ event: 'ws_fallback', reason: 'default_lane_busy' });
+      return { fallback: true, reason: 'default_lane_busy' };
+    }
+    lane.lastUsed = now();
+    lane.inFlight = true;
+    const diagnostics = { transport: 'websocket', continuation: false, fullReplay: true, inputItemsSent: body.input.length, cachedTokens: undefined, connectionId: conn.id, streamId: lane.streamId, reused: false };
     async function* events() {
-      let conn = await getConnection(account, model);
-      diagnostics.connectionId = conn.id;
-      let lane = matchLane(conn, body);
-      let continuation = Boolean(lane && lane.previousResponseId);
-      if (!lane) lane = newLane(conn, body);
-      lane.lastUsed = now();
-      lane.inFlight = true;
-      diagnostics.streamId = lane.streamId;
-      diagnostics.reused = continuation;
+      let useContinuation = continuation && Boolean(lane.previousResponseId);
+      diagnostics.reused = useContinuation;
       let attempt = 0;
       try {
         while (true) {
           attempt++;
-          const create = buildCreate(body, lane, { continuation });
-          diagnostics.continuation = continuation && Boolean(lane.previousResponseId);
-          diagnostics.fullReplay = !diagnostics.continuation;
+          const create = buildCreate(body, lane, { continuation: useContinuation });
+          diagnostics.continuation = useContinuation;
+          diagnostics.fullReplay = !useContinuation;
           diagnostics.inputItemsSent = create.input.length;
           const toolTypes = Array.isArray(create.tools) ? create.tools.map(t => t?.type).filter(Boolean) : [];
           log({ event: 'ws_request', connectionId: conn.id, streamId: lane.streamId ?? undefined, continuation: diagnostics.continuation, fullReplay: diagnostics.fullReplay, inputItemsSent: diagnostics.inputItemsSent, attempt, createFields: Object.keys(create).sort().join(','), toolTypes: toolTypes.join(',') });
@@ -309,9 +326,11 @@ export function createWebSocketUpstream({
             }
             if (value.type === 'response.completed') {
               const resp = value.response;
-              lane.previousResponseId = resp?.id ?? null;
-              lane.lastInput = body.input;
-              lane.lastOutput = Array.isArray(resp?.output) ? resp.output : [];
+              if (continuation) {
+                lane.previousResponseId = resp?.id ?? null;
+                lane.lastInput = body.input;
+                lane.lastOutput = Array.isArray(resp?.output) ? resp.output : [];
+              }
               diagnostics.cachedTokens = resp?.usage?.input_tokens_details?.cached_tokens;
               log({ event: 'ws_completed', connectionId: conn.id, streamId: lane.streamId, cachedTokens: diagnostics.cachedTokens, inputTokens: resp?.usage?.input_tokens, outputTokens: resp?.usage?.output_tokens });
               yield value; return;
@@ -321,7 +340,7 @@ export function createWebSocketUpstream({
           }
           if (retryNotFound && attempt < 2) {
             lane.previousResponseId = null;
-            continuation = false;
+            useContinuation = false;
             log({ event: 'ws_recover', connectionId: conn.id, streamId: lane.streamId, reason: 'previous_response_not_found' });
             continue;
           }
@@ -332,6 +351,9 @@ export function createWebSocketUpstream({
         }
       } finally {
         lane.inFlight = false;
+        // Without the continuation flag a named lane can never be matched again;
+        // release it so concurrent requests do not exhaust the lane budget.
+        if (!continuation && lane.streamId != null) conn.lanes.delete(lane.streamId);
       }
     }
     return { events: events(), diagnostics };
@@ -355,6 +377,7 @@ export function createWebSocketUpstream({
       enabled: true,
       endpoint: target.host,
       defaultLane,
+      continuation,
       connections: connections.size,
       lanes: [...connections.values()].reduce((n, c) => n + c.lanes.size, 0)
     }),
