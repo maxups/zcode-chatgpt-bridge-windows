@@ -41,7 +41,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
   const wsEnabled = websocket?.enabled ?? process.env.ZCODE_BRIDGE_WEBSOCKET === '1';
   const ownsWs = wsEnabled && !wsUpstream;
-  if (wsEnabled && !wsUpstream) wsUpstream = createWebSocketUpstream({ auth, ...(websocket ?? {}), log: entry => transportLog.record(entry) });
+  if (wsEnabled && !wsUpstream) wsUpstream = createWebSocketUpstream({ auth, defaultLane: process.env.ZCODE_BRIDGE_WS_DEFAULT_LANE === '1', ...(websocket ?? {}), log: entry => transportLog.record(entry) });
   const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
   const usage = new UsageLog(store.dir);

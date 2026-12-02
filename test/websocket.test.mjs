@@ -24,6 +24,16 @@ function mockWsServer() {
       const sendError = (code, status = 400) => socket.send(JSON.stringify({ type: 'error', status, stream_id: streamId, error: { type: 'invalid_request_error', code, message: code } }));
       state.creates.push({ streamId, previous_response_id: create.previous_response_id ?? null, inputLength: (create.input || []).length, model: create.model, tools: create.tools ?? null, stream: create.stream, background: create.background });
 
+      if (state.behavior.connLevelError) {
+        state.behavior.connLevelError = false;
+        socket.send(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', code: 'invalid_request_error', message: 'rejected' } }));
+        socket.close(1008, 'policy violation');
+        return;
+      }
+      if (state.behavior.closeWithCode) {
+        const { code, reason } = state.behavior.closeWithCode; state.behavior.closeWithCode = null;
+        socket.close(code, reason); return;
+      }
       if (state.behavior.dropBeforeCreate) { state.behavior.dropBeforeCreate = false; socket.close(); return; }
       const prevId = create.previous_response_id;
       if (prevId && (state.behavior.evictOnce || !cache.has(prevId))) {
@@ -307,6 +317,76 @@ test('WS cancellation aborts the turn without retry', async () => {
   } finally { await ws.close(); await srv.close(); }
 });
 
+test('WS surfaces a connection-level error that has no stream_id', async () => {
+  const srv = await mockWsServer();
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true });
+  try {
+    srv.state.behavior.connLevelError = true;
+    const r = await collect(ws.stream(body([dev, user('x')]), { accountId: 'a' }));
+    assert.equal(r.complete, null);
+    assert.ok(r.events.some(e => e.type === 'error' && e.code === 'invalid_request_error'), 'real error code surfaced, not a generic disconnect');
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS logs close code, sanitized reason and server initiation', async () => {
+  const srv = await mockWsServer();
+  const logs = [];
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, log: e => logs.push(e) });
+  try {
+    srv.state.behavior.closeWithCode = { code: 1008, reason: 'policy violation' };
+    await collect(ws.stream(body([dev, user('x')]), { accountId: 'a' }));
+    const d = logs.find(e => e.event === 'ws_disconnected');
+    assert.ok(d);
+    assert.equal(d.closeCode, 1008);
+    assert.equal(d.closeReason, 'policy violation');
+    assert.equal(d.initiatedBy, 'server');
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS marks bridge-initiated closes', async () => {
+  const srv = await mockWsServer();
+  const logs = [];
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, log: e => logs.push(e) });
+  try {
+    await collect(ws.stream(body([dev, user('x')]), { accountId: 'a' }));
+    ws.closeAll();
+    await new Promise(r => setTimeout(r, 50));
+    assert.ok(logs.some(e => e.event === 'ws_disconnected' && e.initiatedBy === 'bridge'));
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS logs received server event types and create field metadata safely', async () => {
+  const srv = await mockWsServer();
+  const logs = [];
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, log: e => logs.push(e) });
+  try {
+    await collect(ws.stream(body([dev, user('metadata')], { tools: [{ type: 'function', name: 'a', parameters: { type: 'object' } }] }), { accountId: 'a' }));
+    assert.ok(logs.some(e => e.event === 'ws_event' && e.eventType === 'response.created'));
+    assert.ok(logs.some(e => e.event === 'ws_event' && e.eventType === 'response.completed'));
+    const req = logs.find(e => e.event === 'ws_request');
+    const fields = req.createFields.split(',');
+    assert.ok(fields.includes('model') && fields.includes('store') && fields.includes('input'));
+    assert.ok(!fields.includes('stream') && !fields.includes('background'));
+    assert.equal(req.toolTypes, 'function'); // raw tools as passed; the server adapter normalizes to namespace before WS
+    assert.ok(!JSON.stringify(logs).includes('metadata'));
+  } finally { await ws.close(); await srv.close(); }
+});
+
+test('WS default lane (no stream_id) supports a sequential session', async () => {
+  const srv = await mockWsServer();
+  const ws = createWebSocketUpstream({ auth: fakeAuth(), endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true, defaultLane: true });
+  try {
+    const t1 = await collect(ws.stream(body([dev, user('seq')]), { accountId: 'a' }));
+    assert.equal(t1.diagnostics.streamId, null);
+    assert.equal(srv.state.creates[0].streamId, undefined);
+    const t2 = await collect(ws.stream(body([dev, user('seq'), ...t1.complete.output, user('next')]), { accountId: 'a' }));
+    assert.equal(t2.diagnostics.continuation, true);
+    assert.equal(srv.state.creates[1].streamId, undefined);
+    assert.ok(t2.complete.usage.input_tokens_details.cached_tokens > 0);
+    assert.equal(ws.health().defaultLane, true);
+  } finally { await ws.close(); await srv.close(); }
+});
+
 test('WS endpoint allowlist rejects non-OpenAI hosts by default', () => {
   assert.throws(() => createWebSocketUpstream({ auth: fakeAuth(), endpoint: 'wss://evil.example/v1/responses' }), /documented public Responses host/);
   assert.throws(() => createWebSocketUpstream({ auth: fakeAuth(), endpoint: 'ws://api.openai.com/v1/responses' }), /documented public Responses host/);
@@ -321,7 +401,7 @@ test('bridge integration: WS flag routes /v1/responses over WebSocket and logs d
   store.state.accounts.a = { clientId: 'issued', subject: 'u', accessToken: 'fake', refreshToken: 'fake-r', scopes: ['openid', 'resource.invoke', 'chatgpt.tokens.use.direct'], expiresAt: Date.now() + 3600_000 };
   const app = await startBridge({ store, port: 0, websocket: { enabled: true, endpoint: srv.url, allowHosts: ['127.0.0.1'], allowPort: true } });
   t.after(async () => { await rm(dir, { recursive: true, force: true }); await srv.close(); });
-  const post = input => fetch(`${app.origin}/v1/responses`, { method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-luna', stream: true, input }) });
+  const post = input => fetch(`${app.origin}/v1/responses`, { method: 'POST', headers: { authorization: `Bearer ${store.state.localApiKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-luna', stream: true, input, tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object' } }] }) });
   const r1 = await post([dev, user('integration')]);
   const text1 = await r1.text();
   assert.ok(text1.includes('response.completed'));
@@ -335,4 +415,6 @@ test('bridge integration: WS flag routes /v1/responses over WebSocket and logs d
   assert.ok(transport.some(e => e.event === 'ws_connected'));
   assert.ok(transport.some(e => e.event === 'ws_request' && e.fullReplay === true));
   assert.ok(transport.some(e => e.event === 'ws_completed'));
+  // SIWC tool normalization: the adapter wraps flat function tools into a namespace before WS.
+  assert.ok(transport.some(e => e.event === 'ws_request' && e.toolTypes === 'namespace'));
 });

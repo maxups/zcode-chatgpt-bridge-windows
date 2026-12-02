@@ -3,11 +3,13 @@ import { join } from 'node:path';
 
 // Only structured transport metadata is stored. Authorization tokens, request
 // bodies, response bodies and provider messages are never accepted here.
-const EVENTS = new Set(['transport_response', 'transport_error', 'ws_connected', 'ws_disconnected', 'ws_request', 'ws_completed', 'ws_recover']);
+const EVENTS = new Set(['transport_response', 'transport_error', 'ws_connected', 'ws_disconnected', 'ws_request', 'ws_completed', 'ws_recover', 'ws_event', 'ws_error_unrouted']);
 const PHASES = new Set(['connect', 'request', 'headers', 'stream', 'client']);
 const CODE = /^[a-zA-Z0-9_.:-]{1,100}$/;
 const CONNECTION = /^(?:conn|ws)_[0-9]{1,9}$/;
 const STREAM = /^[a-zA-Z0-9_.-]{1,256}$/;
+const FIELDLIST = /^[a-zA-Z0-9_,.-]{1,500}$/;
+const REASON = /^[\x20-\x7E]{1,120}$/;
 const ALPN = new Set(['h2', 'http/1.1', 'http/1.0']);
 function text(value, pattern = CODE) {
   return typeof value === 'string' && pattern.test(value) ? value : undefined;
@@ -24,8 +26,16 @@ function sanitize(entry) {
   if (PHASES.has(entry?.phase)) out.phase = entry.phase;
   if (Number.isInteger(entry?.status) && entry.status >= 100 && entry.status <= 599) out.status = entry.status;
   if (Number.isInteger(entry?.durationMs) && entry.durationMs >= 0) out.durationMs = entry.durationMs;
-  for (const key of ['errorName', 'errorCode', 'causeCode', 'closeReason', 'reason', 'model']) {
+  for (const key of ['errorName', 'errorCode', 'causeCode', 'closeReason', 'reason', 'model', 'eventType']) {
     const value = text(entry?.[key]);
+    if (value) out[key] = value;
+  }
+  const closeReason = text(entry?.closeReason, REASON);
+  if (closeReason) out.closeReason = closeReason;
+  if (Number.isInteger(entry?.closeCode) && entry.closeCode >= 0 && entry.closeCode <= 65535) out.closeCode = entry.closeCode;
+  if (entry?.initiatedBy === 'bridge' || entry?.initiatedBy === 'server') out.initiatedBy = entry.initiatedBy;
+  for (const key of ['createFields', 'toolTypes']) {
+    const value = text(entry?.[key], FIELDLIST);
     if (value) out[key] = value;
   }
   if (ALPN.has(entry?.alpn)) out.alpn = entry.alpn;
