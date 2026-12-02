@@ -30,6 +30,7 @@ function sanitize(entry) {
   const errorCode = text(entry?.errorCode, 100);
   if (errorCode && /^[a-zA-Z0-9_.-]{1,100}$/.test(errorCode)) out.errorCode = errorCode;
   if (entry?.mode === 'foreground' || entry?.mode === 'background') out.mode = entry.mode;
+  if (entry?.transport === 'http' || entry?.transport === 'websocket') out.transport = entry.transport;
   for (const key of ['inputTokens', 'cachedTokens', 'outputTokens', 'reasoningTokens', 'durationMs']) {
     const value = entry?.[key];
     if (Number.isFinite(value) && value >= 0) out[key] = Math.trunc(value);

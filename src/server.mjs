@@ -12,6 +12,7 @@ import { evaluateClientBinding, lookupClientExecutable } from './client-binding.
 import { PROVIDER_NAME, errorMessage, normalizeLocale } from './i18n.mjs';
 import { UsageLog } from './usage.mjs';
 import { TransportLog } from './transport-log.mjs';
+import { createWebSocketUpstream } from './websocket.mjs';
 import { createDiagnostics, loadDiagnosticsKey } from './diagnostics.mjs';
 
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
@@ -33,11 +34,14 @@ function drained(res) {
     res.once('drain', done); res.once('close', done);
   });
 }
-export async function startBridge({ store, network, port = store.state.port, auth, upstream } = {}) {
+export async function startBridge({ store, network, port = store.state.port, auth, upstream, wsUpstream, websocket } = {}) {
   const transportLog = new TransportLog(store.dir);
   const ownsNetwork = !network;
   network ||= createNetwork({ log: entry => transportLog.record(entry) });
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
+  const wsEnabled = websocket?.enabled ?? process.env.ZCODE_BRIDGE_WEBSOCKET === '1';
+  const ownsWs = wsEnabled && !wsUpstream;
+  if (wsEnabled && !wsUpstream) wsUpstream = createWebSocketUpstream({ auth, ...(websocket ?? {}), log: entry => transportLog.record(entry) });
   const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
   const usage = new UsageLog(store.dir);
@@ -108,7 +112,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
       if (req.headers.host !== new URL(origin).host) throw new BridgeError(403, 'invalid_host', '请使用 127.0.0.1 本地地址。');
       if (req.headers.origin && req.headers.origin !== origin) throw new BridgeError(403, 'invalid_origin', '拒绝跨站请求。');
       const url = new URL(req.url, origin); const path = url.pathname;
-      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION, cacheDiagnostics: cacheDiagnosticsActive, cacheKey: cacheKeyEnabled, transport: network.health?.() ?? null });
+      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION, cacheDiagnostics: cacheDiagnosticsActive, cacheKey: cacheKeyEnabled, transport: network.health?.() ?? null, websocket: wsUpstream ? wsUpstream.health() : { enabled: false } });
       if (req.method === 'GET' && ['/', '/app.js', '/i18n.js', '/style.css'].includes(path)) {
         const file = path === '/' ? 'index.html' : path.slice(1);
         const content = await readFile(new URL(file, PUBLIC));
@@ -144,8 +148,8 @@ export async function startBridge({ store, network, port = store.state.port, aut
         return json(res, 200, { ok: true, consentBackground: next, stoppedBackgroundRequests: stopped }); }
       if (req.method === 'POST' && path === '/api/zcode/configure') { await readBody(req); const models = await upstream.models(); return json(res, 200, await configureZCode(store, { baseUrl: `${origin}/v1`, apiKey: store.state.localApiKey, models })); }
       if (req.method === 'POST' && path === '/api/login') { const body = await readBody(req); return json(res, 200, { url: auth.begin(body.accountId, origin) }); }
-      if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, result); }
-      if (req.method === 'POST' && path === '/api/select') { const body = await readBody(req); for (const c of active) c.abort(); await auth.select(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, { ok: true }); }
+      if (req.method === 'POST' && path === '/api/logout') { const body = await readBody(req); for (const c of active) c.abort(); wsUpstream?.closeAll?.(); const result = await auth.logout(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, result); }
+      if (req.method === 'POST' && path === '/api/select') { const body = await readBody(req); for (const c of active) c.abort(); wsUpstream?.closeAll?.(); await auth.select(body.accountId); history.clear(); upstream.catalogs.clear(); await writePluginStatus(); return json(res, 200, { ok: true }); }
       if (req.method === 'GET' && ['/api/models', '/v1/models'].includes(path)) {
         const models = await upstream.models(url.searchParams.get('refresh') === '1');
         return json(res, 200, path === '/v1/models' ? { object: 'list', data: models.map(m => ({ id: m.id, object: 'model', owned_by: 'openai', created: 0 })) } : { models });
@@ -186,6 +190,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
         active.add(controller); if (background) backgrounds.add(controller);
         let transportContext;
+        let wsDiagnostics;
         const started = Date.now(); let terminal = false; let complete; let heartbeat;
         let failureCode; let failureStatus = 502; let failureQuota = false; let failureCounted = false; let failureUsage; let usageLogged = false;
         let cacheDiagnostics = null;
@@ -208,6 +213,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
           entry.cacheKeyInjected = cacheKeyInjected;
           entry.cacheDiagnosticsRequested = cacheDiagnosticsRequested;
           entry.cacheDiagnosticsRejected = cacheDiagnosticsRejected;
+          entry.transport = wsDiagnostics ? 'websocket' : 'http';
           if (cacheDiagnostics && typeof cacheDiagnostics === 'object') {
             if (typeof cacheDiagnostics.type === 'string') entry.cacheDiagnosticType = cacheDiagnostics.type.slice(0, 64);
             if (typeof cacheDiagnostics.reason === 'string') entry.cacheDiagnosticReason = cacheDiagnostics.reason.slice(0, 128);
@@ -217,17 +223,25 @@ export async function startBridge({ store, network, port = store.state.port, aut
           usageWrites = usageWrites.catch(() => {}).then(() => usage.record(entry)).then(() => writeUsageSummary()).catch(() => {});
         };
         try {
-          const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
-          transportContext = network.transportFor?.(response) ?? null;
-          network.setPhase?.(transportContext, 'stream');
-          // Some official edge responses omit Content-Type while returning valid SSE.
-          // An explicit incompatible type is rejected; otherwise the SSE parser validates every frame.
-          const contentType = response.headers.get('content-type');
-          if (contentType && !contentType.includes('text/event-stream')) throw new BridgeError(502, 'sse_expected', '上游未返回流式响应。');
+          let upstreamEvents;
+          if (wsUpstream) {
+            const ws = wsUpstream.stream(body, { signal, accountId, rawInput: input });
+            upstreamEvents = ws.events;
+            wsDiagnostics = ws.diagnostics;
+          } else {
+            const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
+            transportContext = network.transportFor?.(response) ?? null;
+            network.setPhase?.(transportContext, 'stream');
+            // Some official edge responses omit Content-Type while returning valid SSE.
+            // An explicit incompatible type is rejected; otherwise the SSE parser validates every frame.
+            const contentType = response.headers.get('content-type');
+            if (contentType && !contentType.includes('text/event-stream')) throw new BridgeError(502, 'sse_expected', '上游未返回流式响应。');
+            upstreamEvents = sseEvents(response.body);
+          }
           // Upstream is always asked to stream (adapter forces stream:true/store:false);
           // non-streaming clients get the collected response.completed as JSON.
           if (wantsStream) { res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-accel-buffering': 'no' }); res.flushHeaders(); heartbeat = setInterval(() => { if (!res.destroyed && !res.writableNeedDrain) res.write(': keepalive\n\n'); }, 20_000); heartbeat.unref(); }
-          for await (const value of sseEvents(response.body)) {
+          for await (const value of upstreamEvents) {
             if (value.type === 'response.output_item.done' && Number.isInteger(value.output_index) && value.item) outputItems.set(value.output_index, value.item);
             if (value.type === 'response.completed') {
               if (!value.response?.id || !Array.isArray(value.response.output)) throw new BridgeError(502, 'response_invalid', '完成事件缺少响应内容。');
@@ -334,6 +348,7 @@ export async function startBridge({ store, network, port = store.state.port, aut
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     if (ownsNetwork) await network.close?.();
+    if (ownsWs) await wsUpstream.close?.();
     await transportLog.flush();
     await flushUsage();
     await writeUsageSummary().catch(() => {});

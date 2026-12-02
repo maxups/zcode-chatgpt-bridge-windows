@@ -3,13 +3,17 @@ import { join } from 'node:path';
 
 // Only structured transport metadata is stored. Authorization tokens, request
 // bodies, response bodies and provider messages are never accepted here.
-const EVENTS = new Set(['transport_response', 'transport_error']);
+const EVENTS = new Set(['transport_response', 'transport_error', 'ws_connected', 'ws_disconnected', 'ws_request', 'ws_completed', 'ws_recover']);
 const PHASES = new Set(['connect', 'request', 'headers', 'stream', 'client']);
 const CODE = /^[a-zA-Z0-9_.:-]{1,100}$/;
-const CONNECTION = /^conn_[0-9]{1,9}$/;
+const CONNECTION = /^(?:conn|ws)_[0-9]{1,9}$/;
+const STREAM = /^[a-zA-Z0-9_.-]{1,256}$/;
 const ALPN = new Set(['h2', 'http/1.1', 'http/1.0']);
 function text(value, pattern = CODE) {
   return typeof value === 'string' && pattern.test(value) ? value : undefined;
+}
+function uint(value) {
+  return Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 function sanitize(entry) {
@@ -20,14 +24,20 @@ function sanitize(entry) {
   if (PHASES.has(entry?.phase)) out.phase = entry.phase;
   if (Number.isInteger(entry?.status) && entry.status >= 100 && entry.status <= 599) out.status = entry.status;
   if (Number.isInteger(entry?.durationMs) && entry.durationMs >= 0) out.durationMs = entry.durationMs;
-  for (const key of ['errorName', 'errorCode', 'causeCode', 'closeReason']) {
+  for (const key of ['errorName', 'errorCode', 'causeCode', 'closeReason', 'reason', 'model']) {
     const value = text(entry?.[key]);
     if (value) out[key] = value;
   }
   if (ALPN.has(entry?.alpn)) out.alpn = entry.alpn;
   const connectionId = text(entry?.connectionId, CONNECTION);
   if (connectionId) out.connectionId = connectionId;
-  if (typeof entry?.reused === 'boolean') out.reused = entry.reused;
+  const streamId = text(entry?.streamId, STREAM);
+  if (streamId) out.streamId = streamId;
+  for (const key of ['reused', 'continuation', 'fullReplay']) if (typeof entry?.[key] === 'boolean') out[key] = entry[key];
+  for (const key of ['inputItemsSent', 'cachedTokens', 'inputTokens', 'outputTokens', 'attempt']) {
+    const value = uint(entry?.[key]);
+    if (value !== undefined) out[key] = value;
+  }
   if (entry?.httpVersion === '2.0' || entry?.httpVersion === '1.1') out.httpVersion = entry.httpVersion;
   return out;
 }
