@@ -32,7 +32,22 @@ ZCode не модифицируется: он подключается как о
   `incomplete_<reason>`), тайм-аут — 504 `request_timeout`.
 - Upstream всегда получает `stream:true` и `store:false`; toolset, reasoning и кэширование
   не менялись. `reasoning=none` не считается признаком фонового запроса.
-- Тесты: 63/63.
+- Тесты: 71/71.
+
+### 2026-12-02 — транспорт и диагностика
+- `ZCODE_BRIDGE_KEEPALIVE_MS` (по умолчанию 4000) и `ZCODE_BRIDGE_HTTP2=1` — независимые
+  параметры транспорта; HTTP/2 включается только явно, иначе остаётся HTTP/1.1 + SSE.
+- `/health` показывает эффективные `keepAliveMs`, `http2`, тип dispatcher, число открытых
+  соединений, последний ALPN и обезличенный id соединения.
+- Переменные окружения: `ZCODE_BRIDGE_KEEPALIVE_MS` (мс, по умолчанию 4000) и
+  `ZCODE_BRIDGE_HTTP2=1` (opt-in; без него только HTTP/1.1).
+- `transport.jsonl` в каталоге данных: `error.name`, `error.code`, `cause.code`, фаза,
+  ALPN, `conn_N`, признак переиспользования и причина закрытия. Токены, промпты, ответы
+  и тела запросов не пишутся.
+- `err.bridge_error` локализован для ru/en/zh; китайский fallback больше не попадает
+  в журнал ZCode при русской локали.
+- Тесты: 71/71, включая локальный TLS mock: reuse HTTP/1.1 через 5–10 с, ALPN h2,
+  fallback на HTTP/1.1, SSE, отмена, тайм-аут и разрыв потока без лишних retry.
 
 ### 2026-12-01/02 — статистика, индикатор и диагностика
 - Локальный `usage.jsonl` (модель, effort, input/cached/output/reasoning, длительность,
@@ -135,9 +150,9 @@ node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\scripts\uninstall-win.mjs"
 ```bat
 npm test
 ```
-63/63: базовые, Windows/DPAPI, consent/binding, совместимость ZCode 4.0.0, локализация,
+71/71: базовые, Windows/DPAPI, consent/binding, совместимость ZCode 4.0.0, локализация,
 журнал `usage.jsonl`, агрегаты 5ч/24ч/7д, HTTP 429 и SSE `response.failed`, plugin-status без секретов,
-нестриминговые клиенты, обработка `response.incomplete` и тайм-аутов.
+нестриминговые клиенты, обработка `response.incomplete` и тайм-аутов, TLS-транспорт.
 
 ---
 
@@ -149,4 +164,4 @@ provider-aware `composer.status` indicator and a quota-page view. Local `usage.j
 (5h/24h/7d by model) are not remaining subscription quota; prompts and tokens are never logged.
 Install: `npm install --omit=dev --ignore-scripts && node scripts/install-win.mjs`.
 Console languages: Russian (default) / English / 中文. Credentials are DPAPI-protected.
-Tests: 63/63. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Tests: 71/71. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

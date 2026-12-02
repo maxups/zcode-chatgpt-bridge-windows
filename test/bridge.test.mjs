@@ -321,7 +321,8 @@ test('cache diagnostics record hashes and prefix changes without content', async
   const raw = await readFile(join(store.dir, 'usage.jsonl'), 'utf8');
   const entries = raw.trim().split('\n').map(line => JSON.parse(line));
   const a = entries.at(-2), b = entries.at(-1);
-  assert.equal(a.cacheKeyPresent, true); assert.match(a.cacheKeyHash, /^[a-f0-9]{64}$/);
+  assert.equal(a.rawCacheKeyPresent, true); assert.match(a.rawCacheKeyHash, /^[a-f0-9]{64}$/);
+  assert.equal(a.upstreamCacheKeyPresent, true); assert.match(a.upstreamCacheKeyHash, /^[a-f0-9]{64}$/);
   assert.equal(a.commonPrefixItems, null); assert.equal(a.firstChangedItemIndex, null);
   assert.equal(b.commonPrefixItems, a.inputHashes.length); assert.equal(b.firstChangedItemIndex, a.inputHashes.length);
   assert.equal(a.instructionsHash, b.instructionsHash); assert.equal(a.instructionsChanged, false);
@@ -410,12 +411,18 @@ test('cache flags are independent and OFF by default', async t => {
 test('CACHE_KEY injects only prompt_cache_key', async t => {
   process.env.ZCODE_BRIDGE_CACHE_KEY = '1';
   t.after(() => { delete process.env.ZCODE_BRIDGE_CACHE_KEY; });
-  const { request, app, calls } = await serverFixture(t, () => streamResponse([complete()]));
+  const { request, app, calls, store } = await serverFixture(t, () => streamResponse([complete()]));
   await (await request('/v1/responses', { model: 'm', input: 'x' })).text();
   await (await request('/v1/responses', { model: 'm', input: 'x' })).text();
   await app.flushUsage();
   const sent = JSON.parse(calls.at(-1).init.body);
   assert.equal(typeof sent.prompt_cache_key, 'string'); assert.equal(sent.prompt_cache_options, undefined);
+  const entries = (await readFile(join(store.dir, 'usage.jsonl'), 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  const e = entries.at(-1);
+  assert.equal(e.cacheKeyInjected, true);
+  assert.equal(e.rawCacheKeyPresent, false); assert.equal(e.rawCacheKeyHash, null);
+  assert.equal(e.upstreamCacheKeyPresent, true); assert.match(e.upstreamCacheKeyHash, /^[a-f0-9]{64}$/);
+  assert.equal(entries[0].upstreamCacheKeyHash, e.upstreamCacheKeyHash);
 });
 test('CACHE_DIAGNOSTICS compares only same account/model/session/effort/toolset and never adds a key', async t => {
   process.env.ZCODE_BRIDGE_CACHE_DIAGNOSTICS = '1';

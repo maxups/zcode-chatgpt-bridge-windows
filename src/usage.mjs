@@ -43,9 +43,9 @@ function sanitize(entry) {
   const hexField = (key, length) => {
     const value = entry?.[key];
     if (typeof value === 'string' && HEX.test(value) && value.length === length) out[key] = value;
-    else if (value === null && key === 'cacheKeyHash') out[key] = null;
+    else if (value === null && (key === 'rawCacheKeyHash' || key === 'upstreamCacheKeyHash')) out[key] = null;
   };
-  for (const key of ['sessionHash', 'instructionsHash', 'rawInstructionsHash', 'toolsHash', 'rawToolsHash', 'toolNamesHash', 'rawToolNamesHash', 'cacheKeyHash', 'serializedInstructionsHash', 'rawSerializedInstructionsHash', 'serializedToolsHash', 'rawSerializedToolsHash', 'toolCompositionHash', 'rawToolCompositionHash', 'toolOrderHash', 'toolSchemasHash', 'rawToolSchemasHash']) hexField(key, 64);
+  for (const key of ['sessionHash', 'instructionsHash', 'rawInstructionsHash', 'toolsHash', 'rawToolsHash', 'toolNamesHash', 'rawToolNamesHash', 'rawCacheKeyHash', 'upstreamCacheKeyHash', 'serializedInstructionsHash', 'rawSerializedInstructionsHash', 'serializedToolsHash', 'rawSerializedToolsHash', 'toolCompositionHash', 'rawToolCompositionHash', 'toolOrderHash', 'toolSchemasHash', 'rawToolSchemasHash']) hexField(key, 64);
   const hashArray = (key, length) => {
     const value = entry?.[key];
     if (!Array.isArray(value)) return;
@@ -73,7 +73,7 @@ function sanitize(entry) {
     if (value === null) out[key] = null;
     else if (Number.isInteger(value) && value >= 0) out[key] = value;
   }
-  for (const key of ['cacheKeyPresent', 'previousResponseIdPresent', 'instructionsChanged', 'toolsChanged', 'toolNamesChanged', 'cacheKeyInjected', 'cacheDiagnosticsRequested', 'cacheDiagnosticsRejected']) {
+  for (const key of ['rawCacheKeyPresent', 'upstreamCacheKeyPresent', 'previousResponseIdPresent', 'instructionsChanged', 'toolsChanged', 'toolNamesChanged', 'cacheKeyInjected', 'cacheDiagnosticsRequested', 'cacheDiagnosticsRejected']) {
     if (typeof entry?.[key] === 'boolean') out[key] = entry[key];
   }
   for (const key of ['cacheDiagnosticType', 'cacheDiagnosticReason']) {

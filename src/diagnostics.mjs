@@ -105,7 +105,8 @@ export function createDiagnostics(key) {
     const rawInstructionsHash = hashJson(raw?.instructions ?? null);
     const instructionsHash = hashJson(body?.instructions ?? null);
     const prefix = comparePrefix(previousInputHashes, normalizedInputHashes);
-    const cacheKeyPresent = raw?.prompt_cache_key !== undefined && raw?.prompt_cache_key !== null;
+    const rawCacheKeyPresent = raw?.prompt_cache_key !== undefined && raw?.prompt_cache_key !== null;
+    const upstreamCacheKeyPresent = body?.prompt_cache_key !== undefined && body?.prompt_cache_key !== null;
     const toolChoice = body?.tool_choice;
     return {
       sessionHash: sessionHash(raw),
@@ -125,8 +126,10 @@ export function createDiagnostics(key) {
       inputBytes: bytes(body?.input),
       commonPrefixItems: prefix.commonPrefixItems,
       firstChangedItemIndex: prefix.firstChangedItemIndex,
-      cacheKeyPresent,
-      cacheKeyHash: cacheKeyPresent ? hashString(raw.prompt_cache_key) : null,
+      rawCacheKeyPresent,
+      rawCacheKeyHash: rawCacheKeyPresent ? hashString(raw.prompt_cache_key) : null,
+      upstreamCacheKeyPresent,
+      upstreamCacheKeyHash: upstreamCacheKeyPresent ? hashString(body.prompt_cache_key) : null,
       previousResponseIdPresent: raw?.previous_response_id !== undefined && raw?.previous_response_id !== null,
       historyPrependedCount: historyCount,
       toolChoiceType: typeof toolChoice === 'string' ? toolChoice : (toolChoice && typeof toolChoice === 'object' ? toolChoice.type ?? null : null),

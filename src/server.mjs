@@ -11,6 +11,7 @@ import { configureZCode, PROVIDER_ID } from './zcode-config.mjs';
 import { evaluateClientBinding, lookupClientExecutable } from './client-binding.mjs';
 import { PROVIDER_NAME, errorMessage, normalizeLocale } from './i18n.mjs';
 import { UsageLog } from './usage.mjs';
+import { TransportLog } from './transport-log.mjs';
 import { createDiagnostics, loadDiagnosticsKey } from './diagnostics.mjs';
 
 const USAGE_URL = 'https://chatgpt.com/settings/usage';
@@ -32,7 +33,10 @@ function drained(res) {
     res.once('drain', done); res.once('close', done);
   });
 }
-export async function startBridge({ store, network = createNetwork(), port = store.state.port, auth, upstream } = {}) {
+export async function startBridge({ store, network, port = store.state.port, auth, upstream } = {}) {
+  const transportLog = new TransportLog(store.dir);
+  const ownsNetwork = !network;
+  network ||= createNetwork({ log: entry => transportLog.record(entry) });
   auth ||= new AuthManager(store, network); upstream ||= new Upstream(auth, network);
   const history = new HistoryCache(); const active = new Set(); const backgrounds = new Set();
   const stats = { startedAt: new Date().toISOString(), completed: 0, failed: 0, cancelled: 0, bindingWarnings: 0, lastError: null, lastRequest: null };
@@ -104,7 +108,7 @@ export async function startBridge({ store, network = createNetwork(), port = sto
       if (req.headers.host !== new URL(origin).host) throw new BridgeError(403, 'invalid_host', '请使用 127.0.0.1 本地地址。');
       if (req.headers.origin && req.headers.origin !== origin) throw new BridgeError(403, 'invalid_origin', '拒绝跨站请求。');
       const url = new URL(req.url, origin); const path = url.pathname;
-      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION, cacheDiagnostics: cacheDiagnosticsActive, cacheKey: cacheKeyEnabled });
+      if (req.method === 'GET' && path === '/health') return json(res, 200, { ok: true, version: VERSION, cacheDiagnostics: cacheDiagnosticsActive, cacheKey: cacheKeyEnabled, transport: network.health?.() ?? null });
       if (req.method === 'GET' && ['/', '/app.js', '/i18n.js', '/style.css'].includes(path)) {
         const file = path === '/' ? 'index.html' : path.slice(1);
         const content = await readFile(new URL(file, PUBLIC));
@@ -181,6 +185,7 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         }
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15 * 60_000)]);
         active.add(controller); if (background) backgrounds.add(controller);
+        let transportContext;
         const started = Date.now(); let terminal = false; let complete; let heartbeat;
         let failureCode; let failureStatus = 502; let failureQuota = false; let failureCounted = false; let failureUsage; let usageLogged = false;
         let cacheDiagnostics = null;
@@ -213,6 +218,8 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         };
         try {
           const response = await upstream.request('/responses', { method: 'POST', body: JSON.stringify(body), signal });
+          transportContext = network.transportFor?.(response) ?? null;
+          network.setPhase?.(transportContext, 'stream');
           // Some official edge responses omit Content-Type while returning valid SSE.
           // An explicit incompatible type is rejected; otherwise the SSE parser validates every frame.
           const contentType = response.headers.get('content-type');
@@ -272,6 +279,8 @@ export async function startBridge({ store, network = createNetwork(), port = sto
         } catch (e) {
           if (controller.signal.aborted) { stats.cancelled++; requestUsage(499, 'cancelled'); }
           else {
+            // Log the undici/fetch exception without request or response content.
+            if (!(e instanceof BridgeError)) network.logTransportError?.(e, transportContext, 'stream');
             // The overall request budget elapsed (AbortSignal.timeout) or the
             // upstream socket timed out: surface 504 instead of a generic 502.
             const timedOut = ['TimeoutError', 'AbortError', 'HeadersTimeoutError', 'BodyTimeoutError'].includes(e?.name);
@@ -324,6 +333,8 @@ export async function startBridge({ store, network = createNetwork(), port = sto
     for (const c of active) c.abort();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
+    if (ownsNetwork) await network.close?.();
+    await transportLog.flush();
     await flushUsage();
     await writeUsageSummary().catch(() => {});
     await writePluginStatus(true).catch(() => {});

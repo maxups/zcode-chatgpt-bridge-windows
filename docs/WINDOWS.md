@@ -71,6 +71,16 @@ node "%LOCALAPPDATA%\ZCode ChatGPT Bridge\app\scripts\uninstall-win.mjs"
   ZCode невозможна. Для сильной привязки нужен эфемерный токен, который ZCode получает и подписывает
   (изменение ZCode), либо named-pipe с проверкой подписи процесса.
 
+## Транспорт и диагностика
+- `ZCODE_BRIDGE_KEEPALIVE_MS` — keep-alive для HTTP/1.1, по умолчанию 4000 мс.
+- `ZCODE_BRIDGE_HTTP2=1` — opt-in HTTP/2 через ALPN; при отказе сервера автоматически
+  используется HTTP/1.1.
+- `GET /health` → `transport: { keepAliveMs, http2, dispatcher, connectionsOpened, lastAlpn,
+  lastConnectionId }`.
+- `transport.jsonl` в каталоге данных содержит только метаданные: `error.name`, `error.code`,
+  `cause.code`, фазу, ALPN, `conn_N`, признак переиспользования и причину закрытия.
+  Токены, промпты, ответы и тела запросов не записываются.
+
 ## SIWC UI/UX
 В консоли моста реализованы: согласие на фоновые запросы, отображение аккаунта/плана, ссылка
 «Manage usage», состояние лимита (`manage_usage_url` в ошибке 429), отзыв (logout с сообщением

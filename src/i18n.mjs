@@ -23,6 +23,7 @@ export function errorMessage(locale, code, fallback) {
 const MESSAGES = {
   ru: {
     'err.generic': 'Не удалось выполнить запрос.',
+    'err.bridge_error': 'Ошибка транспорта моста. Проверьте сеть, прокси и журнал transport.jsonl.',
     'err.unauthorized': 'Неверный локальный ключ доступа. Откройте консоль моста.',
     'err.invalid_host': 'Используйте локальный адрес 127.0.0.1.',
     'err.invalid_origin': 'Кросс-сайтовый запрос отклонён.',
@@ -81,6 +82,7 @@ const MESSAGES = {
   },
   en: {
     'err.generic': 'The request could not be completed.',
+    'err.bridge_error': 'Bridge transport error. Check the network, proxy and transport.jsonl.',
     'err.unauthorized': 'Invalid local access key. Open the bridge console.',
     'err.invalid_host': 'Use the local address 127.0.0.1.',
     'err.invalid_origin': 'Cross-site request rejected.',
@@ -139,6 +141,7 @@ const MESSAGES = {
   },
   zh: {
     'err.generic': '请求未能完成。',
+    'err.bridge_error': '桥接传输错误。请检查网络、代理和 transport.jsonl。',
     'err.unauthorized': '本地访问密钥无效。请打开桥接控制台。',
     'err.invalid_host': '请使用 127.0.0.1 本地地址。',
     'err.invalid_origin': '拒绝跨站请求。',
